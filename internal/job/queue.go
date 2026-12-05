@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"faster-whisper-gui/internal/atomicfile"
 	"faster-whisper-gui/internal/transcribe"
 )
 
@@ -27,10 +30,13 @@ type Pipeline struct {
 	ProbeDuration func(ctx context.Context, mediaPath string) (time.Duration, error)
 	TmpDir        string
 	Engine        transcribe.Engine
-	// PostProcess, if set, runs on the finished .srt (given its path) before
-	// the job is marked done — internal/appserver wires it to the repetition
-	// cleanup in internal/subtitle. A failure is logged but never fails the
-	// job: the subtitle file whisper-cli wrote is still valid without it.
+	// PostProcess, if set, runs on the finished subtitle before the job is
+	// marked done — internal/appserver wires it to the repetition cleanup in
+	// internal/subtitle. It is given the path of a scratch copy in TmpDir
+	// (<jobid>.srt), not the final location next to the media, so it must work
+	// on that one file and not rely on its name or neighbours; the queue
+	// delivers the result afterwards. A failure is logged but never fails the
+	// job: the subtitle the engine wrote is still valid without it.
 	PostProcess func(srtPath string) error
 }
 
@@ -398,6 +404,14 @@ func (q *Queue) process(j *Job) {
 
 	tmpWav := filepath.Join(q.pipeline.TmpDir, j.ID+".wav")
 	defer os.Remove(tmpWav)
+	// whisper-cli does not write to the real destination: it opens its output
+	// through the system ANSI code page (936 on a Chinese Windows), where a name
+	// with e.g. a katakana "・" turns into an invalid "?" and the write silently
+	// fails. It gets this ASCII scratch name instead, and Go (UTF-16 file APIs)
+	// moves the finished subtitle into place below.
+	scratchPrefix := filepath.Join(q.pipeline.TmpDir, j.ID)
+	scratchSRT := scratchPrefix + ".srt"
+	defer os.Remove(scratchSRT)
 
 	if !q.setStatus(j.ID, StatusExtractingAudio, 0, "Extracting audio") {
 		return
@@ -441,7 +455,7 @@ func (q *Queue) process(j *Job) {
 		AudioPath:     tmpWav,
 		ModelPath:     j.Request.ModelPath,
 		Language:      j.Request.Language,
-		OutputPrefix:  OutputPrefix(j.Request),
+		OutputPrefix:  scratchPrefix,
 		MaxLen:        j.Request.MaxLen,
 		MaxContext:    j.Request.MaxContext,
 		TotalDuration: duration,
@@ -463,11 +477,26 @@ func (q *Queue) process(j *Job) {
 		return
 	}
 
-	srtPath := opts.OutputPrefix + ".srt"
 	if q.pipeline.PostProcess != nil {
-		if err := q.pipeline.PostProcess(srtPath); err != nil {
-			slog.Warn("subtitle post-processing failed; keeping whisper-cli's output as is", "job", j.ID, "path", srtPath, "error", err)
+		if err := q.pipeline.PostProcess(scratchSRT); err != nil {
+			slog.Warn("subtitle post-processing failed; keeping whisper-cli's output as is", "job", j.ID, "path", scratchSRT, "error", err)
 		}
+	}
+	// Only now does the subtitle appear at its real destination, already cleaned.
+	srtPath := OutputPrefix(j.Request) + ".srt"
+	if err := deliverSubtitle(scratchSRT, srtPath); err != nil {
+		// The transcription already cost minutes of GPU time: do not throw the
+		// result away together with the scratch files just because the
+		// destination could not be written. (Not for a canceled job — the user
+		// asked for no result.)
+		if ctx.Err() == nil {
+			kept := scratchPrefix + ".kept.srt" // outside config.CleanTmpDir's pattern: never swept
+			if os.Rename(scratchSRT, kept) == nil {
+				err = fmt.Errorf("%w (the finished transcript was kept at %s)", err, kept)
+			}
+		}
+		q.finishWithError(j.ID, ctx, err)
+		return
 	}
 	q.store.Update(j.ID, func(job *Job) {
 		job.Status = StatusDone
@@ -475,6 +504,58 @@ func (q *Queue) process(j *Job) {
 		job.SRTPath = srtPath
 	})
 	q.events.Publish(j.ID, "done", map[string]string{"srtPath": srtPath})
+}
+
+// deliverSubtitle puts the finished scratch subtitle at dst, replacing any
+// earlier one. It copies rather than renames because tmp/ and the media folder
+// are often on different drives.
+//
+// The preferred way is atomicfile (temp file + rename), so a failure never
+// leaves a partial or half-replaced .srt next to the media. That rename fails on
+// Windows ("Access is denied") when the existing .srt is held open without
+// delete-sharing by a player or editor — a case fsbrowse.EnsureWritable's
+// open-for-write probe at submit time does not catch, and one that whisper-cli
+// itself used to handle by truncating and writing the file in place. So when the
+// atomic replace fails, writing in place is tried before giving up.
+func deliverSubtitle(scratch, dst string) error {
+	in, err := os.Open(scratch)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return errors.New("the transcription engine finished but produced no subtitle file")
+		}
+		return fmt.Errorf("read subtitle: %w", err)
+	}
+	defer in.Close()
+
+	copyTo := func(w io.Writer) error {
+		_, err := io.Copy(w, in)
+		return err
+	}
+	atomicErr := atomicfile.Write(dst, copyTo)
+	if atomicErr == nil {
+		return nil
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("save subtitle to %s: %w", dst, atomicErr)
+	}
+	if err := writeInPlace(dst, copyTo); err != nil {
+		return fmt.Errorf("save subtitle to %s: %w (writing it in place failed too: %v; the file may be open in a media player)", dst, atomicErr, err)
+	}
+	slog.Warn("could not replace the subtitle atomically; wrote it in place", "path", dst, "error", atomicErr)
+	return nil
+}
+
+// writeInPlace truncates (creating if needed) and fills dst through one handle.
+func writeInPlace(dst string, fill func(io.Writer) error) error {
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := fill(f); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // finishWithError records a job as canceled (if its context was the reason

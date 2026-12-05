@@ -126,6 +126,42 @@ func TestLoadCreatesLayoutAndCleanTmpDirWipesIt(t *testing.T) {
 	}
 }
 
+// A crash mid-job leaves the job's scratch subtitle (<16 hex job id>.srt) in
+// tmp; it must be swept like the scratch WAV, but nothing else that merely ends
+// in .srt — a mistaken -root must not cost someone their own subtitles.
+func TestCleanTmpDirRemovesOnlyScratchSubtitles(t *testing.T) {
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	write := func(name string) string {
+		p := filepath.Join(cfg.TmpDir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	scratch := write("0123456789abcdef.srt")
+	mine := []string{
+		write("lecture.srt"),
+		write("0123456789abcdef.srt.bak"),
+		write("0123456789abcde.srt"),   // 15 hex digits: not a job id
+		write("0123456789abcdefg.srt"), // 17
+		write("0123456789abcdez.srt"),  // not hex
+	}
+	if err := cfg.CleanTmpDir(); err != nil {
+		t.Fatalf("CleanTmpDir: %v", err)
+	}
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Error("the stale scratch subtitle should have been removed")
+	}
+	for _, p := range mine {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("CleanTmpDir removed %s, which is not a scratch subtitle", filepath.Base(p))
+		}
+	}
+}
+
 func TestLoadRecoversFromCorruptSettings(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte("{not json"), 0o644); err != nil {

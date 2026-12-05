@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"faster-whisper-gui/internal/settings"
@@ -145,12 +146,18 @@ func (c *Config) EffectiveDefaultVideoDir() string {
 	return c.Settings.Get().DefaultVideoDir
 }
 
-// CleanTmpDir removes leftover scratch WAVs from a previous run that crashed
-// before its own cleanup ran (internal/job's queue otherwise removes each
-// job's temp WAV itself on both success and failure). Only top-level *.wav
-// files are touched — a mistaken -root pointing at a directory whose "tmp"
-// holds someone's other files must not wipe them — and a file that can't be
-// removed (still locked) doesn't stop the rest: the errors are joined.
+// scratchSubtitleRe matches the scratch subtitle internal/job has whisper-cli
+// write into tmp/ (<job id>.srt, where a job id is 8 random bytes in lower-case
+// hex — see job.newJobID) before moving it next to the media.
+var scratchSubtitleRe = regexp.MustCompile(`^[0-9a-f]{16}\.srt$`)
+
+// CleanTmpDir removes leftovers from a previous run that crashed before its own
+// cleanup ran (internal/job's queue otherwise removes each job's scratch WAV and
+// scratch subtitle itself on both success and failure). Only top-level *.wav
+// files and job-id-named *.srt files are touched — a mistaken -root pointing at
+// a directory whose "tmp" holds someone's other files (their own subtitles
+// included) must not wipe them — and a file that can't be removed (still
+// locked) doesn't stop the rest: the errors are joined.
 func (c *Config) CleanTmpDir() error {
 	entries, err := os.ReadDir(c.TmpDir)
 	if err != nil {
@@ -158,7 +165,10 @@ func (c *Config) CleanTmpDir() error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".wav") {
+		if e.IsDir() {
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(e.Name()), ".wav") && !scratchSubtitleRe.MatchString(e.Name()) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(c.TmpDir, e.Name())); err != nil {
