@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"faster-whisper-gui/internal/transcribe"
 )
@@ -21,6 +25,26 @@ type fakeEngine struct {
 	maxRunning int
 	delay      time.Duration
 	err        error
+
+	// noSRT makes a successful run write no subtitle, like whisper-cli exiting 0
+	// after failing to open its output file.
+	noSRT bool
+	// asciiOnly mimics whisper-cli on a GBK system: an output prefix with a
+	// character outside the system ANSI code page cannot be opened, so nothing is
+	// written (and the exit status is still 0).
+	asciiOnly bool
+	prefixes  []string // OutputPrefix of every call
+}
+
+const fakeSRT = "1\n00:00:00,000 --> 00:00:02,000\nHello\n\n"
+
+func isASCII(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *fakeEngine) Transcribe(ctx context.Context, opts transcribe.Options, onProgress func(transcribe.Progress)) error {
@@ -29,6 +53,7 @@ func (f *fakeEngine) Transcribe(ctx context.Context, opts transcribe.Options, on
 	if f.running > f.maxRunning {
 		f.maxRunning = f.running
 	}
+	f.prefixes = append(f.prefixes, opts.OutputPrefix)
 	f.mu.Unlock()
 
 	defer func() {
@@ -47,7 +72,16 @@ func (f *fakeEngine) Transcribe(ctx context.Context, opts transcribe.Options, on
 	if onProgress != nil {
 		onProgress(transcribe.Progress{Percent: 100})
 	}
-	return f.err
+	if f.err != nil {
+		return f.err
+	}
+	// Only the file-name part matters: the directory (e.g. a temp dir under a
+	// non-ASCII user name) is something real whisper-cli handles as long as the
+	// characters exist in the ANSI code page.
+	if f.noSRT || (f.asciiOnly && !isASCII(filepath.Base(opts.OutputPrefix))) {
+		return nil
+	}
+	return os.WriteFile(opts.OutputPrefix+".srt", []byte(fakeSRT), 0o644)
 }
 
 // fakePublisher records every published event for assertions.
@@ -113,11 +147,12 @@ func TestQueueRunsJobsSequentially(t *testing.T) {
 	}
 	q := NewQueue(store, pipeline, pub)
 
-	j1, err := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	mediaDir := t.TempDir() // a job that finishes really writes its .srt next to the media
+	j1, err := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "1.mp4"), OutputMode: OutputSameAsSource})
 	if err != nil {
 		t.Fatalf("Submit(1): %v", err)
 	}
-	j2, err := q.Submit(Request{MediaPath: `E:\v\2.mp4`, OutputMode: OutputSameAsSource})
+	j2, err := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "2.mp4"), OutputMode: OutputSameAsSource})
 	if err != nil {
 		t.Fatalf("Submit(2): %v", err)
 	}
@@ -277,7 +312,7 @@ func TestQueueProbeFailureIsNotFatal(t *testing.T) {
 	}
 	q := NewQueue(store, pipeline, pub)
 
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
 }
 
@@ -298,10 +333,18 @@ func TestQueueFullReturnsErrQueueFull(t *testing.T) {
 	}
 	q := NewQueue(store, pipeline, &fakePublisher{})
 	defer close(block)
+	// Once unblocked the worker really processes jobs (writing files); drain it
+	// before the temp directories are removed.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
+	})
+	mediaDir := t.TempDir()
 
 	var fullErr error
 	for i := 0; i < 200 && fullErr == nil; i++ {
-		_, fullErr = q.Submit(Request{MediaPath: fmt.Sprintf(`E:\v\%d.mp4`, i), OutputMode: OutputSameAsSource})
+		_, fullErr = q.Submit(Request{MediaPath: filepath.Join(mediaDir, fmt.Sprintf("%d.mp4", i)), OutputMode: OutputSameAsSource})
 	}
 	if !errors.Is(fullErr, ErrQueueFull) {
 		t.Fatalf("Submit never reported ErrQueueFull, last err = %v", fullErr)
@@ -314,41 +357,239 @@ func TestQueueFullReturnsErrQueueFull(t *testing.T) {
 	}
 }
 
+// PostProcess works on the scratch subtitle in TmpDir, so the destination only
+// ever sees the cleaned file; a PostProcess failure still delivers the raw one.
 func TestQueuePostProcessRunsBeforeDoneAndNeverFailsTheJob(t *testing.T) {
+	const cleaned = "cleaned by PostProcess\n"
 	for _, tc := range []struct {
 		name string
 		err  error
-	}{{"ok", nil}, {"error is non-fatal", errors.New("disk full")}} {
+		want string // what must end up next to the media
+	}{
+		{"cleaned copy is delivered", nil, fakeSRT + cleaned},
+		{"error is non-fatal, raw output is delivered", errors.New("disk full"), fakeSRT},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewStore()
+			mediaDir, tmpDir := t.TempDir(), t.TempDir()
 			var gotPath string
 			var statusAtCall Status
+			var existedAtCall bool
 			pipeline := Pipeline{
 				ExtractAudio:  noopFfmpeg,
 				ProbeDuration: fixedDuration(time.Second),
-				TmpDir:        t.TempDir(),
+				TmpDir:        tmpDir,
 				Engine:        &fakeEngine{},
 			}
 			var jobID string
 			pipeline.PostProcess = func(srtPath string) error {
 				gotPath = srtPath
+				_, statErr := os.Stat(srtPath)
+				existedAtCall = statErr == nil
 				j, _ := store.Get(jobID)
 				statusAtCall = j.Status
+				if tc.err == nil { // what the real cleanup does: rewrite the file it is given
+					f, err := os.OpenFile(srtPath, os.O_APPEND|os.O_WRONLY, 0)
+					if err != nil {
+						return err
+					}
+					if _, err := f.WriteString(cleaned); err != nil {
+						f.Close()
+						return err
+					}
+					return f.Close()
+				}
 				return tc.err
 			}
 			q := NewQueue(store, pipeline, &fakePublisher{})
-			j, _ := q.Submit(Request{MediaPath: `E:\v\clip.mp4`, OutputMode: OutputSameAsSource})
+			j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "clip.mp4"), OutputMode: OutputSameAsSource})
 			jobID = j.ID
 
 			final := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
-			if gotPath != `E:\v\clip.srt` || final.SRTPath != gotPath {
-				t.Errorf("PostProcess path = %q, SRTPath = %q", gotPath, final.SRTPath)
+			if want := filepath.Join(mediaDir, "clip.srt"); final.SRTPath != want {
+				t.Errorf("SRTPath = %q, want %q", final.SRTPath, want)
+			}
+			if gotPath != filepath.Join(tmpDir, j.ID+".srt") {
+				t.Errorf("PostProcess path = %q, want the scratch subtitle in TmpDir", gotPath)
+			}
+			if !existedAtCall {
+				t.Error("the subtitle must already exist when PostProcess runs")
 			}
 			if statusAtCall.IsTerminal() {
 				t.Errorf("PostProcess must run before the job is marked done, status was %s", statusAtCall)
 			}
+			if got, err := os.ReadFile(final.SRTPath); err != nil || string(got) != tc.want {
+				t.Errorf("delivered subtitle = %q, %v; want %q", got, err, tc.want)
+			}
 		})
 	}
+}
+
+// The reported bug: whisper-cli on a GBK system cannot open an output path with a
+// character outside the ANSI code page (here the katakana middle dot) and still
+// exits 0, so the job claimed "saved" while no .srt existed. The engine must be
+// given an ASCII scratch path, and the queue must move the result to the real,
+// Unicode destination itself.
+func TestQueueDeliversSubtitleWithNonANSIFileName(t *testing.T) {
+	store := NewStore()
+	mediaDir, tmpDir := t.TempDir(), t.TempDir()
+	media := filepath.Join(mediaDir, "YouTuber・経営者・元政治家…今年、100人 [yB9sWbzWrhk].mkv")
+	want := strings.TrimSuffix(media, ".mkv") + ".srt"
+	// An old subtitle from an earlier run is replaced, as whisper-cli itself would.
+	if err := os.WriteFile(want, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engine := &fakeEngine{asciiOnly: true}
+	q := NewQueue(store, Pipeline{
+		ExtractAudio:  noopFfmpeg,
+		ProbeDuration: fixedDuration(time.Second),
+		TmpDir:        tmpDir,
+		Engine:        engine,
+	}, &fakePublisher{})
+
+	j, err := q.Submit(Request{MediaPath: media, OutputMode: OutputSameAsSource})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	final := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
+
+	if final.SRTPath != want {
+		t.Errorf("SRTPath = %q, want %q", final.SRTPath, want)
+	}
+	if got, err := os.ReadFile(want); err != nil || string(got) != fakeSRT {
+		t.Errorf("subtitle at the destination = %q, %v; want the new transcription", got, err)
+	}
+	engine.mu.Lock()
+	prefix := engine.prefixes[0]
+	engine.mu.Unlock()
+	if filepath.Dir(prefix) != tmpDir || !isASCII(filepath.Base(prefix)) {
+		t.Errorf("engine OutputPrefix = %q, want an ASCII name inside TmpDir", prefix)
+	}
+	assertDirEntries(t, tmpDir) // scratch WAV/SRT are cleaned up
+}
+
+// assertDirEntries checks that dir holds exactly the named files. The queue marks
+// a job terminal before its deferred cleanup (removing the scratch WAV/SRT) has
+// run, so a single read right after waitForStatus races it; poll briefly.
+func assertDirEntries(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	var got []string
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = got[:0]
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if strings.Join(got, "\n") == strings.Join(want, "\n") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("entries in %s = %q, want %q", dir, got, want)
+			return
+		}
+	}
+}
+
+// A clean exit that left no subtitle behind must fail the job, never "done".
+func TestQueueFailsWhenEngineWritesNoSubtitle(t *testing.T) {
+	store := NewStore()
+	pub := &fakePublisher{}
+	mediaDir, tmpDir := t.TempDir(), t.TempDir()
+	q := NewQueue(store, Pipeline{
+		ExtractAudio:  noopFfmpeg,
+		ProbeDuration: fixedDuration(time.Second),
+		TmpDir:        tmpDir,
+		Engine:        &fakeEngine{noSRT: true},
+	}, pub)
+
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "clip.mp4"), OutputMode: OutputSameAsSource})
+	final := waitForStatus(t, store, j.ID, StatusFailed, 2*time.Second)
+
+	if !strings.Contains(final.Error, "no subtitle") {
+		t.Errorf("Error = %q, want it to say no subtitle was produced", final.Error)
+	}
+	if final.SRTPath != "" {
+		t.Errorf("SRTPath = %q on a failed job, want empty", final.SRTPath)
+	}
+	if _, err := os.Stat(filepath.Join(mediaDir, "clip.srt")); err == nil {
+		t.Error("no .srt should exist at the destination")
+	}
+	if got := pub.eventTypesFor(j.ID); got[len(got)-1] != "error" {
+		t.Errorf("last event = %v, want an error event", got)
+	}
+	assertDirEntries(t, tmpDir)
+}
+
+// When the finished subtitle cannot be placed at all (here a directory squats on
+// the target, so neither the atomic replace nor a write in place can work) the job
+// fails with the reason — and the transcript, which cost minutes of GPU time, is
+// kept rather than deleted with the scratch files.
+func TestQueueFailsWhenSubtitleCannotBeDeliverButKeepsTheTranscript(t *testing.T) {
+	store := NewStore()
+	mediaDir, tmpDir := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(mediaDir, "clip.srt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	q := NewQueue(store, Pipeline{
+		ExtractAudio:  noopFfmpeg,
+		ProbeDuration: fixedDuration(time.Second),
+		TmpDir:        tmpDir,
+		Engine:        &fakeEngine{},
+	}, &fakePublisher{})
+
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "clip.mp4"), OutputMode: OutputSameAsSource})
+	final := waitForStatus(t, store, j.ID, StatusFailed, 2*time.Second)
+
+	kept := filepath.Join(tmpDir, j.ID+".kept.srt")
+	if !strings.Contains(final.Error, "save subtitle") || !strings.Contains(final.Error, "clip.srt") {
+		t.Errorf("Error = %q, want it to name the subtitle that could not be saved", final.Error)
+	}
+	if !strings.Contains(final.Error, kept) {
+		t.Errorf("Error = %q, want it to say where the transcript was kept (%s)", final.Error, kept)
+	}
+	assertDirEntries(t, tmpDir, j.ID+".kept.srt") // scratch WAV gone, transcript kept
+	if got, err := os.ReadFile(kept); err != nil || string(got) != fakeSRT {
+		t.Errorf("kept transcript = %q, %v; want the engine's output", got, err)
+	}
+}
+
+// An existing .srt that another program holds open (a player, an editor) passes
+// the submit-time writability probe and used to be overwritten in place by
+// whisper-cli, but cannot be replaced by a rename on Windows. The job must still
+// deliver, by writing into the existing file.
+func TestQueueDeliversOverAnExistingSubtitleHeldOpenElsewhere(t *testing.T) {
+	store := NewStore()
+	mediaDir, tmpDir := t.TempDir(), t.TempDir()
+	dst := filepath.Join(mediaDir, "clip.srt")
+	if err := os.WriteFile(dst, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(dst) // read handle without delete-sharing, like most programs' open
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	q := NewQueue(store, Pipeline{
+		ExtractAudio:  noopFfmpeg,
+		ProbeDuration: fixedDuration(time.Second),
+		TmpDir:        tmpDir,
+		Engine:        &fakeEngine{},
+	}, &fakePublisher{})
+
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "clip.mp4"), OutputMode: OutputSameAsSource})
+	final := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
+
+	if final.SRTPath != dst {
+		t.Errorf("SRTPath = %q, want %q", final.SRTPath, dst)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != fakeSRT {
+		t.Errorf("subtitle = %q, %v; want the new transcription", got, err)
+	}
+	assertDirEntries(t, mediaDir, "clip.srt") // no stray .atomic-*.tmp
+	assertDirEntries(t, tmpDir)
 }
 
 func TestQueuePostProcessSkippedWhenTranscriptionFails(t *testing.T) {
@@ -376,7 +617,14 @@ func TestSubmitRejectsDuplicateTargetAtomically(t *testing.T) {
 		Engine:        &fakeEngine{delay: 500 * time.Millisecond},
 	}
 	q := NewQueue(NewStore(), pipeline, &fakePublisher{})
-	req := Request{MediaPath: `C:\media.mp4`, OutputMode: OutputSameAsSource}
+	// The one accepted job really writes its .srt (into a temp dir); stop it
+	// before the temp directories are removed.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
+	})
+	req := Request{MediaPath: filepath.Join(t.TempDir(), "media.mp4"), OutputMode: OutputSameAsSource}
 
 	const n = 20
 	var wg sync.WaitGroup
