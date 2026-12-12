@@ -56,6 +56,26 @@ Listens on `http://127.0.0.1:8080` by default (loopback only, never exposed to t
 3. **Progress** — each running or finished job gets its own tab, so you can watch several files' transcriptions at a glance. Jobs still process one at a time under the hood (see [Architecture](#architecture-at-a-glance)); background tabs keep updating live even while you're looking at a different one. Once a job is done, use **Save** to copy that job's `.srt` to another folder, or **Save All Completed** to copy every finished job's `.srt` in the batch to one folder in one click — this is purely an extra copy, the original `.srt` next to the source file (or in your chosen output directory) is written the moment the job finishes either way.
 4. **Job History** — every job ever run this session, click one to reopen (or jump back to) its Progress tab.
 
+## LLM subtitle proofreading (optional)
+
+Whisper's Japanese output has recognition errors (homophones, wrong kanji conversions, particles). This tool can send the subtitle text to a local LLM through [Ollama](https://ollama.com) that fixes only those errors — no Python needed.
+
+**What it does and does not do.** It only corrects text errors in the transcript. It never changes timings, the number of cues or their order, and since the model cannot hear the audio it cannot recover words Whisper missed. Edits that change a cue too much are rejected and the original text is kept. Only Japanese is supported.
+
+**Setup**
+
+1. Install Ollama and pull a Japanese-capable model, for example `ollama pull qwen2.5:14b`.
+2. In the **Settings** panel, under *LLM Proofreading (Ollama)*, choose the model from the dropdown (it lists the models Ollama reports as installed; if Ollama can't be reached you can type the name). The base URL defaults to `http://localhost:11434`. The optional *API key environment variable* field takes the **name** of an environment variable holding an API key, for talking to an OpenAI-compatible endpoint — the key itself is never stored.
+3. Where Ollama keeps its models is controlled by the `OLLAMA_MODELS` environment variable of the Ollama **server** process, not of this tool: set it before starting `ollama serve` (or restart Ollama after setting it), otherwise the models may end up on the C: drive.
+
+Ollama may keep the model loaded for a few minutes after proofreading, so it can still occupy GPU memory when the next transcription starts; proofreading and transcription themselves never run at the same time (they share the same one-job-at-a-time queue).
+
+**Mode A — proofread right after transcription.** Set the language to Japanese and tick *Proofread with LLM after transcription*. The proofread subtitle is saved as `<name>.srt`; the raw Whisper output is **not** kept as a separate copy. Whether Ollama is reachable and the model installed is checked when you start the job, so a problem shows up immediately rather than after a long transcription. If proofreading fails or Ollama is unreachable, the cleaned transcript is still saved and the job finishes with a note that proofreading was skipped. If you cancel while it is proofreading, the un-proofread subtitle is still saved (canceling during transcription saves nothing, as before).
+
+**Mode B — proofread an existing `.srt`.** In the file browser switch from **Media** to **Subtitles**, check one or more `.srt` files and click **Proofread**. The result is written next to the input as `<name>.fixed.srt`; the input is never overwritten (an existing `.fixed.srt` is replaced, and `.fixed.srt` files themselves are not proofread again). If some batches fail, the file is still written with those parts unchanged; submitting the same input again redoes only the failed batches (progress is kept in a `<name>.fixed.srt.cache.json` file next to the output, which disappears once everything succeeded). If every batch fails, nothing is written.
+
+Because mode A keeps no raw copy, try mode B on a few files first and compare the result with the original before relying on mode A. **Known limitation:** apart from the built-in safeguards, the quality of the LLM's edits has not been evaluated — check them yourself.
+
 ## Development
 
 Start both the Go backend and the Vite frontend dev server with a single command (run from the repository root):
@@ -113,4 +133,5 @@ CI (`.github/workflows/ci.yml`) runs the same steps on Windows, including `go te
 - Job history is in-memory only and is lost on restart; at most the 200 most recent jobs are kept, and at most 64 jobs can be waiting at once.
 - Model/binary files must be downloaded and placed manually — no auto-download.
 - Only CPU + NVIDIA CUDA are covered; AMD/Intel Vulkan builds are out of scope.
+- LLM proofreading is Japanese only and needs a separately installed Ollama (or OpenAI-compatible) server; the quality of its edits has not been evaluated beyond the built-in safeguards.
 - Windows only.
