@@ -16,6 +16,11 @@ type Cue struct {
 	Index  int
 	Timing string
 	Lines  []string
+	// RawIndex is the index line verbatim when it is not a plain number (it is
+	// written back unchanged); empty otherwise. NoIndex marks a block that had
+	// no index line at all.
+	RawIndex string
+	NoIndex  bool
 }
 
 // Text returns the cue's lines joined with a single space, which is what
@@ -35,8 +40,10 @@ type File struct {
 
 const utf8BOM = "\xef\xbb\xbf"
 
-// ParseSRT parses SRT data. Blocks without a timing line are skipped; an
-// error is returned only when no cue parses.
+// ParseSRT parses SRT data without losing content: a block without a timing
+// line that follows a cue (its text contained a blank line) is kept as extra
+// lines of that cue, and a non-numeric index line is kept verbatim. An error
+// is returned when no cue parses or when text precedes the first cue.
 func ParseSRT(data []byte) (File, error) {
 	s := string(data)
 	var f File
@@ -51,11 +58,23 @@ func ParseSRT(data []byte) (File, error) {
 	f.TrailingNewline = strings.HasSuffix(s, "\n")
 
 	var block []string
+	var perr error
 	flush := func() {
+		defer func() { block = block[:0] }()
+		if len(block) == 0 {
+			return
+		}
 		if c, ok := parseBlock(block); ok {
 			f.Cues = append(f.Cues, c)
+			return
 		}
-		block = block[:0]
+		if len(f.Cues) == 0 {
+			perr = errors.New("text before the first subtitle cue")
+			return
+		}
+		last := &f.Cues[len(f.Cues)-1]
+		last.Lines = append(last.Lines, "")
+		last.Lines = append(last.Lines, block...)
 	}
 	for _, line := range strings.Split(s, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -66,6 +85,9 @@ func ParseSRT(data []byte) (File, error) {
 	}
 	flush()
 
+	if perr != nil {
+		return File{}, perr
+	}
 	if len(f.Cues) == 0 {
 		return File{}, errors.New("no subtitle cues found")
 	}
@@ -80,12 +102,12 @@ func parseBlock(lines []string) (Cue, bool) {
 			continue
 		}
 		c := Cue{Timing: lines[i], Lines: append([]string(nil), lines[i+1:]...)}
-		if i == 1 {
-			n, err := strconv.Atoi(strings.TrimSpace(lines[0]))
-			if err != nil {
-				return Cue{}, false
-			}
+		if i == 0 {
+			c.NoIndex = true
+		} else if n, err := strconv.Atoi(strings.TrimSpace(lines[0])); err == nil && strconv.Itoa(n) == lines[0] {
 			c.Index = n
+		} else {
+			c.RawIndex = lines[0]
 		}
 		return c, true
 	}
@@ -100,8 +122,15 @@ func WriteSRT(f File) []byte {
 		if i > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(strconv.Itoa(c.Index))
-		b.WriteString("\n")
+		switch {
+		case c.NoIndex:
+		case c.RawIndex != "":
+			b.WriteString(c.RawIndex)
+			b.WriteString("\n")
+		default:
+			b.WriteString(strconv.Itoa(c.Index))
+			b.WriteString("\n")
+		}
 		b.WriteString(c.Timing)
 		for _, l := range c.Lines {
 			b.WriteString("\n")
