@@ -1,9 +1,18 @@
 package appserver
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"testing/fstest"
+
+	"faster-whisper-gui/internal/config"
+	"faster-whisper-gui/internal/settings"
 )
 
 func TestRequireLoopbackAddr(t *testing.T) {
@@ -53,3 +62,62 @@ func TestIndexGetsAPIToken(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelineProofreadReadsSettingsPerCall(t *testing.T) {
+	var mu sync.Mutex
+	var models []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		models = append(models, req.Model)
+		mu.Unlock()
+		reply := `{"items":[{"id":0,"text":"hello"}]}`
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": reply}}},
+		})
+	}))
+	defer srv.Close()
+
+	store, err := settings.Load(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(settings.Paths{OllamaURL: srv.URL, OllamaModel: "model-a"}); err != nil {
+		t.Fatal(err)
+	}
+	p := newPipeline(&config.Config{Settings: store})
+
+	src := []byte("1\n00:00:00,000 --> 00:00:01,000\nhello\n")
+	if _, summary, err := p.ProofreadBytes(context.Background(), src, nil); err != nil {
+		t.Fatal(err)
+	} else if summary != "cues=1 changed=0 rejected=0 failedBatches=0" {
+		t.Errorf("summary = %q", summary)
+	}
+
+	if err := store.Set(settings.Paths{OllamaURL: srv.URL, OllamaModel: "model-b"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.srt"), filepath.Join(dir, "out.srt")
+	if err := writeFile(in, src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ProofreadFile(context.Background(), in, out, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(models) != 2 || models[0] != "model-a" || models[1] != "model-b" {
+		t.Errorf("request models = %v, want [model-a model-b]", models)
+	}
+}
+
+func writeFile(path string, data []byte) error { return os.WriteFile(path, data, 0o644) }
