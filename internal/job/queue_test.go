@@ -135,6 +135,20 @@ func waitForStatus(t *testing.T, store *Store, id string, want Status, timeout t
 	}
 }
 
+// waitForEventCount polls until at least n events of type typ were published
+// for the job: the queue marks a job terminal in the store a moment before it
+// publishes the matching event, so a read right after waitForStatus races it.
+func waitForEventCount(t *testing.T, pub *fakePublisher, id, typ string, n int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for countEvents(pub, id, typ) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s: %d %q events within %s, want %d (events: %v)", id, countEvents(pub, id, typ), typ, timeout, n, pub.eventTypesFor(id))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestQueueRunsJobsSequentially(t *testing.T) {
 	store := NewStore()
 	pub := &fakePublisher{}
@@ -195,15 +209,7 @@ func TestQueueCancel(t *testing.T) {
 
 	waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
 
-	found := false
-	for _, ty := range pub.eventTypesFor(j.ID) {
-		if ty == "canceled" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected a %q event, got %v", "canceled", pub.eventTypesFor(j.ID))
-	}
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
 }
 
 func TestQueueEngineFailure(t *testing.T) {
@@ -228,15 +234,7 @@ func TestQueueEngineFailure(t *testing.T) {
 		t.Error("expected Error to be set on a failed job")
 	}
 
-	found := false
-	for _, ty := range pub.eventTypesFor(j.ID) {
-		if ty == "error" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected an %q event, got %v", "error", pub.eventTypesFor(j.ID))
-	}
+	waitForEventCount(t, pub, j.ID, "error", 1, 2*time.Second)
 }
 
 func TestQueueCancelWhileQueued(t *testing.T) {
@@ -696,7 +694,15 @@ func newProofreadQueue(t *testing.T, engine *fakeEngine, p Pipeline) (*Queue, *S
 	p.ProbeDuration = fixedDuration(time.Second)
 	p.TmpDir = t.TempDir()
 	p.Engine = engine
-	return NewQueue(store, p, pub), store, pub
+	q := NewQueue(store, p, pub)
+	// Registered after t.TempDir, so it runs first: no worker is still using
+	// the directories when they are removed.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
+	})
+	return q, store, pub
 }
 
 func stagesFor(pub *fakePublisher, id string) []string {
@@ -757,6 +763,8 @@ func TestProofreadStageRunsAfterTranscriptionAndDeliversProofread(t *testing.T) 
 	if ti < 0 || pi < ti {
 		t.Errorf("stages = %s; want transcribing then proofreading", stages)
 	}
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "done"); n != 1 {
 		t.Errorf("done events = %d, want 1", n)
 	}
@@ -782,6 +790,8 @@ func TestProofreadFailureDeliversCleanedSubtitleWithWarning(t *testing.T) {
 	if err != nil || string(data) != fakeSRT {
 		t.Errorf("delivered = %q, %v; want the cleaned subtitle unchanged", data, err)
 	}
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "done"); n != 1 {
 		t.Errorf("done events = %d, want 1", n)
 	}
@@ -804,7 +814,8 @@ func TestCancelDuringTranscriptionDeliversNothing(t *testing.T) {
 		t.Error("ProofreadBytes was called for a job canceled during transcription")
 	}
 	assertDirEntries(t, mediaDir)
-	time.Sleep(50 * time.Millisecond)
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
 		t.Errorf("canceled events = %d, want 1", n)
 	}
@@ -834,7 +845,8 @@ func TestCancelDuringProofreadingDeliversCleanedSubtitle(t *testing.T) {
 			t.Errorf("Message = %q, want it to contain %q", canceled.Message, want)
 		}
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
 		t.Errorf("canceled events = %d, want 1", n)
 	}
@@ -882,6 +894,8 @@ func TestProofreadJobWritesFixedAndNeverTouchesInput(t *testing.T) {
 		t.Error("a proofread job must not run the transcription engine")
 	}
 	engine.mu.Unlock()
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "done"); n != 1 {
 		t.Errorf("done events = %d, want 1", n)
 	}
@@ -904,7 +918,8 @@ func TestProofreadJobAllFailedMarksFailedWritesNothing(t *testing.T) {
 		t.Errorf("Error = %q", failed.Error)
 	}
 	assertDirEntries(t, dir, "in.srt")
-	time.Sleep(50 * time.Millisecond)
+	waitForEventCount(t, pub, j.ID, "error", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "error"); n != 1 {
 		t.Errorf("error events = %d, want 1", n)
 	}
@@ -926,7 +941,8 @@ func TestProofreadJobCancelWritesNothing(t *testing.T) {
 	q.Cancel(j.ID)
 	waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
 	assertDirEntries(t, dir, "in.srt")
-	time.Sleep(50 * time.Millisecond)
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
 	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
 		t.Errorf("canceled events = %d, want 1", n)
 	}

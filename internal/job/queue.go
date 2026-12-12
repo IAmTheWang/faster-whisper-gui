@@ -1,6 +1,7 @@
 package job
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -573,7 +574,10 @@ func (q *Queue) proofreadScratch(ctx context.Context, id, scratchSRT string) (me
 	src, err := os.ReadFile(scratchSRT)
 	if err != nil {
 		slog.Warn("could not read the subtitle for proofreading", "job", id, "error", err)
-		return skipped, false
+		return "Subtitle saved, but proofreading skipped (the subtitle could not be read back)", false
+	}
+	if len(bytes.TrimSpace(src)) == 0 {
+		return "Subtitle saved; there was nothing to proofread", false
 	}
 	out, summary, err := q.pipeline.ProofreadBytes(ctx, src, q.proofreadProgress(id))
 	if err != nil {
@@ -585,7 +589,7 @@ func (q *Queue) proofreadScratch(ctx context.Context, id, scratchSRT string) (me
 	}
 	if err := os.WriteFile(scratchSRT, out, 0o644); err != nil {
 		slog.Warn("could not store the proofread subtitle; delivering the cleaned one", "job", id, "error", err)
-		return skipped, false
+		return "Subtitle saved, but proofreading skipped (the proofread subtitle could not be stored)", false
 	}
 	return "Proofread: " + summary, false
 }
