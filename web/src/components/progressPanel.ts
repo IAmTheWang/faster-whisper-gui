@@ -279,7 +279,9 @@ export function mountProgressPanel(
       resultEl.textContent = state.error ?? 'Failed'
       resultEl.className = 'progress-result error'
     } else if (state.status === 'canceled') {
-      resultEl.textContent = 'Job canceled'
+      resultEl.textContent = state.srtPath
+        ? `Job canceled. The subtitle without proofreading was saved to: ${state.srtPath}`
+        : 'Job canceled'
       resultEl.className = 'progress-result'
     } else if (state.cancelError) {
       resultEl.textContent = state.cancelError
@@ -367,6 +369,10 @@ export function mountProgressPanel(
       onCanceled: () => {
         applyCanceled(state)
         finish()
+        // The canceled event has no payload, but a job canceled while
+        // proofreading still saved its un-proofread subtitle: its srtPath is
+        // only on the snapshot.
+        void sync(id, state)
       },
       // Fires when the shared stream opens or reconnects: also covers the very
       // first load of this tab, so there is no separate initial fetch.

@@ -1,7 +1,9 @@
 import { api, type UpdateSettingsRequest } from '../api'
 import { dirnameOf, errMsg, requireEl } from '../dom'
+import { Sequencer } from './listing'
 import { mountDirPicker, type PickerKind } from './dirPicker'
 
+// The four path fields that have a Browse button.
 type SettingsField = 'ffmpegPath' | 'whisperCliPath' | 'modelsDir' | 'defaultVideoDir'
 
 const SETTINGS_FIELDS: readonly SettingsField[] = ['ffmpegPath', 'whisperCliPath', 'modelsDir', 'defaultVideoDir']
@@ -53,6 +55,24 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
         </div>
       </div>
       <div class="picker-mount"></div>
+      <h3 class="settings-subhead">LLM Proofreading (Ollama)</h3>
+      <div class="field">
+        <label for="setting-ollamaUrl">Ollama URL</label>
+        <input type="text" id="setting-ollamaUrl" class="settings-input" placeholder="Use default URL" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="field">
+        <label for="setting-ollamaModel-text">Model</label>
+        <div class="settings-row">
+          <select id="setting-ollamaModel-select" class="settings-input ollama-model-select" aria-label="Ollama model" hidden></select>
+          <input type="text" id="setting-ollamaModel-text" class="settings-input ollama-model-text" placeholder="Model name, e.g. qwen3:14b" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn-secondary ollama-refresh-btn">Refresh models</button>
+        </div>
+        <div class="settings-hint ollama-note" aria-live="polite"></div>
+      </div>
+      <div class="field">
+        <label for="setting-ollamaKeyEnv">API key environment variable (optional)</label>
+        <input type="text" id="setting-ollamaKeyEnv" class="settings-input" placeholder="Name of the variable, not the key itself" autocomplete="off" spellcheck="false" />
+      </div>
       <div class="settings-actions">
         <button type="button" class="btn-primary save-btn">Save Settings</button>
         <button type="button" class="btn-secondary reset-btn">Reset to Default</button>
@@ -67,6 +87,15 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
     modelsDir: requireEl<HTMLInputElement>(root, 'input[data-field="modelsDir"]'),
     defaultVideoDir: requireEl<HTMLInputElement>(root, 'input[data-field="defaultVideoDir"]'),
   }
+
+  const ollamaUrlInput = requireEl<HTMLInputElement>(root, '#setting-ollamaUrl')
+  const ollamaKeyEnvInput = requireEl<HTMLInputElement>(root, '#setting-ollamaKeyEnv')
+  // The text input always holds the model value that gets saved; the select is
+  // a convenience shown instead of it while Ollama reports installed models.
+  const ollamaModelText = requireEl<HTMLInputElement>(root, '.ollama-model-text')
+  const ollamaModelSelect = requireEl<HTMLSelectElement>(root, '.ollama-model-select')
+  const ollamaRefreshBtn = requireEl<HTMLButtonElement>(root, '.ollama-refresh-btn')
+  const ollamaNote = requireEl<HTMLDivElement>(root, '.ollama-note')
 
   const saveBtn = requireEl<HTMLButtonElement>(root, '.save-btn')
   const resetBtn = requireEl<HTMLButtonElement>(root, '.reset-btn')
@@ -83,7 +112,62 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
     inputs.modelsDir.value = s.modelsDir
     inputs.modelsDir.placeholder = `Default: ${s.modelsDirDefault}`
     inputs.defaultVideoDir.value = s.defaultVideoDir
+    ollamaUrlInput.value = s.ollamaUrl
+    ollamaUrlInput.placeholder = s.ollamaUrlDefault ? `Default: ${s.ollamaUrlDefault}` : 'Use default URL'
+    ollamaModelText.value = s.ollamaModel
+    ollamaKeyEnvInput.value = s.ollamaKeyEnv
   }
+
+  // Latest wins: a slow answer for an earlier refresh must not overwrite a newer one.
+  const ollamaSeq = new Sequencer()
+
+  function showModelText(note: string): void {
+    ollamaModelSelect.hidden = true
+    ollamaModelText.hidden = false
+    ollamaNote.textContent = note
+  }
+
+  async function refreshOllamaModels(): Promise<void> {
+    const ticket = ollamaSeq.next()
+    ollamaRefreshBtn.disabled = true
+    try {
+      const res = await api.ollamaModels()
+      if (!ollamaSeq.isCurrent(ticket)) return
+      if (!res.reachable || res.models.length === 0) {
+        showModelText(
+          res.reachable
+            ? 'Ollama is reachable but reports no installed models: type a model name.'
+            : `Ollama is not reachable${res.error ? ` (${res.error})` : ''}: type the model name.`,
+        )
+        return
+      }
+      const current = ollamaModelText.value.trim()
+      const options = [{ value: '', label: 'Not set' }, ...res.models.map((m) => ({ value: m, label: m }))]
+      if (current && !res.models.includes(current)) options.push({ value: current, label: `${current} (not installed)` })
+      ollamaModelSelect.replaceChildren(
+        ...options.map((o) => {
+          const opt = document.createElement('option')
+          opt.value = o.value
+          opt.textContent = o.label
+          return opt
+        }),
+      )
+      ollamaModelSelect.value = current
+      ollamaModelSelect.hidden = false
+      ollamaModelText.hidden = true
+      ollamaNote.textContent = ''
+    } catch (err) {
+      if (!ollamaSeq.isCurrent(ticket)) return
+      showModelText(`Could not list models: ${errMsg(err)}. Type the model name.`)
+    } finally {
+      if (ollamaSeq.isCurrent(ticket)) ollamaRefreshBtn.disabled = false
+    }
+  }
+
+  ollamaModelSelect.addEventListener('change', () => {
+    ollamaModelText.value = ollamaModelSelect.value
+  })
+  ollamaRefreshBtn.addEventListener('click', () => void refreshOllamaModels())
 
   function openPicker(field: SettingsField, kind: PickerKind): void {
     formError.textContent = ''
@@ -113,6 +197,7 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
     try {
       await api.updateSettings(body)
       await loadSettings()
+      void refreshOllamaModels()
       onSaved()
     } catch (err) {
       formError.textContent = errMsg(err)
@@ -130,6 +215,9 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
         whisperCliPath: inputs.whisperCliPath.value.trim(),
         modelsDir: inputs.modelsDir.value.trim(),
         defaultVideoDir: inputs.defaultVideoDir.value.trim(),
+        ollamaUrl: ollamaUrlInput.value.trim(),
+        ollamaModel: ollamaModelText.value.trim(),
+        ollamaKeyEnv: ollamaKeyEnvInput.value.trim(),
       },
       saveBtn,
       'Saving...',
@@ -138,13 +226,15 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
 
   resetBtn.addEventListener('click', () =>
     submit(
-      { ffmpegPath: '', whisperCliPath: '', modelsDir: '', defaultVideoDir: '' },
+      { ffmpegPath: '', whisperCliPath: '', modelsDir: '', defaultVideoDir: '', ollamaUrl: '', ollamaModel: '', ollamaKeyEnv: '' },
       resetBtn,
       'Resetting...',
     ),
   )
 
-  loadSettings().catch((err) => {
-    formError.textContent = `Could not load settings: ${errMsg(err)}`
-  })
+  loadSettings()
+    .then(() => refreshOllamaModels())
+    .catch((err) => {
+      formError.textContent = `Could not load settings: ${errMsg(err)}`
+    })
 }

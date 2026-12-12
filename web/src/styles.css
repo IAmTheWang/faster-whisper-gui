@@ -650,3 +650,70 @@ body {
   font-size: 12px;
   color: var(--text-dim);
 }
+
+/* Media / Subtitles mode switch (directory browser) */
+
+.mode-switch {
+  display: inline-flex;
+  gap: 2px;
+  margin-bottom: 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.mode-option {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 12px;
+  border-radius: 4px;
+}
+
+.mode-option:hover,
+.mode-option:focus-visible {
+  background: var(--hover-bg);
+}
+
+.mode-option.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.proofread-btn {
+  margin-left: auto;
+}
+
+.proofread-note {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+
+.proofread-note:empty {
+  display: none;
+}
+
+/* LLM proofreading settings */
+
+.settings-subhead {
+  margin: 16px 0 8px;
+  font-size: 14px;
+}
+
+.settings-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
+
+.settings-hint:empty {
+  display: none;
+}
+
+.settings-input[hidden] {
+  display: none;
+}

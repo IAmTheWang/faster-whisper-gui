@@ -2,6 +2,7 @@ import { api, type OutputMode } from '../api'
 import { errMsg, parseBoundedInt, requireEl } from '../dom'
 import { activeTabId, openTabs, selectedMedia, type TabInfo } from '../state'
 import { summarizeFailures } from './jobFailures'
+import { canOfferProofread } from './proofread'
 
 export interface JobConfigPanelHandle {
   refreshModels: () => Promise<void>
@@ -22,6 +23,11 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
       <div class="field">
         <label for="language-select">Language</label>
         <select id="language-select" class="language-select"></select>
+      </div>
+      <div class="field proofread-field" hidden>
+        <label class="radio-label">
+          <input type="checkbox" class="proofread-checkbox" /> Proofread with LLM after transcription
+        </label>
       </div>
       <div class="field">
         <label>Output Location</label>
@@ -54,6 +60,8 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
   const languageSelect = requireEl<HTMLSelectElement>(root, '.language-select')
   const outputModeRadios = root.querySelectorAll<HTMLInputElement>('input[name="outputMode"]')
   const outputDirInput = requireEl<HTMLInputElement>(root, '.output-dir')
+  const proofreadField = requireEl<HTMLDivElement>(root, '.proofread-field')
+  const proofreadCheckbox = requireEl<HTMLInputElement>(root, '.proofread-checkbox')
   const maxLenInput = requireEl<HTMLInputElement>(root, '.max-len')
   const maxContextInput = requireEl<HTMLInputElement>(root, '.max-context')
   const startBtn = requireEl<HTMLButtonElement>(root, '.start-btn')
@@ -69,6 +77,15 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
       outputDirInput.disabled = getOutputMode() !== 'custom'
     })
   })
+
+  // The switch exists only for Japanese; leaving ja hides AND unchecks it so a
+  // hidden, forgotten tick can never reach the server.
+  function syncProofreadSwitch(): void {
+    const offered = canOfferProofread(languageSelect.value)
+    proofreadField.hidden = !offered
+    if (!offered) proofreadCheckbox.checked = false
+  }
+  languageSelect.addEventListener('change', syncProofreadSwitch)
 
   selectedMedia.subscribe((files) => {
     if (files.length === 0) {
@@ -125,6 +142,7 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
         languageSelect,
         languages.map((l) => ({ value: l.code, label: l.label })),
       )
+      syncProofreadSwitch()
     } catch (err) {
       formError.textContent = `Could not load languages: ${errMsg(err)}`
     }
@@ -158,6 +176,7 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
     }
     const maxContext = maxContextParsed ?? 0
     const modelId = modelSelect.value
+    const proofread = canOfferProofread(language) && proofreadCheckbox.checked
 
     startBtn.disabled = true
     try {
@@ -176,6 +195,7 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
             outputDir,
             maxLen,
             maxContext,
+            ...(proofread ? { proofread: true } : {}),
           })
           newTabs.push({ id: res.jobId, mediaName: file.name })
           createdPaths.add(file.path)
