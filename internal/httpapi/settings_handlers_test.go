@@ -163,3 +163,23 @@ func TestPutSettingsRejectsBadOllamaURL(t *testing.T) {
 		}
 	}
 }
+
+func TestPutSettingsRejectsOllamaURLCredentials(t *testing.T) {
+	s := newTestServer(t)
+	if rr := putSettings(t, s, `{"ollamaUrl":"http://good:11434"}`); rr.Code != 200 {
+		t.Fatalf("setup PUT: %d", rr.Code)
+	}
+	for _, u := range []string{"http://user:pass@host:11434", "http://user@host"} {
+		body, _ := json.Marshal(map[string]string{"ollamaUrl": u})
+		rr := putSettings(t, s, string(body))
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%q: code %d, want 400", u, rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), "pass") || strings.Contains(rr.Body.String(), "user") {
+			t.Errorf("%q: response echoes input: %s", u, rr.Body)
+		}
+		if got := getSettings(t, s); got.OllamaURL != "http://good:11434" {
+			t.Errorf("%q: stored URL changed to %q", u, got.OllamaURL)
+		}
+	}
+}

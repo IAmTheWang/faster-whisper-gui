@@ -106,6 +106,9 @@ func validateOllamaURL(raw string) (string, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("scheme must be http or https")
 	}
+	if u.User != nil {
+		return "", fmt.Errorf("URL must not contain credentials")
+	}
 	if u.Hostname() == "" {
 		return "", fmt.Errorf("URL has no host")
 	}
