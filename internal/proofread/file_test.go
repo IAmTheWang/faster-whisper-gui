@@ -29,12 +29,15 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-// fixChat appends "!" to every batch id's text.
 func mustAtoi(s string) int {
-	n, _ := strconv.Atoi(s)
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		panic(err)
+	}
 	return n
 }
 
+// fixChat appends "！" to every batch id's text.
 func fixChat(ctx context.Context, system, user string, temp float64) (string, error) {
 	ids := idsIn(user)
 	texts := map[int]string{}
@@ -242,5 +245,47 @@ func TestProofreadFileJapanesePath(t *testing.T) {
 	}
 	if !strings.Contains(readFile(t, out), "一！") {
 		t.Fatal("bad output")
+	}
+}
+
+func TestProofreadFileRejectsOutputEqualToInput(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "a.srt")
+	writeFile(t, in, sampleSRT)
+	for _, out := range []string{in, filepath.Join(dir, ".", "a.srt")} {
+		if _, err := ProofreadFile(context.Background(), fixChat, Params{Model: "m"}, in, out, nil); err == nil {
+			t.Fatalf("expected error for out=%q", out)
+		}
+	}
+	if readFile(t, in) != sampleSRT {
+		t.Fatal("input modified")
+	}
+	if _, err := os.Stat(in + ".cache.json"); !os.IsNotExist(err) {
+		t.Fatal("no sidecar expected")
+	}
+}
+
+func TestProofreadFileSidecarSaveFailureIsNotFatal(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "a.srt"), filepath.Join(dir, "a.fixed.srt")
+	writeFile(t, in, bigSRT(BatchSize+5))
+	if err := os.Mkdir(out+".cache.json", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chat := func(ctx context.Context, system, user string, temp float64) (string, error) {
+		if ids := idsIn(user); ids[0] >= BatchSize {
+			return "", errors.New("boom")
+		}
+		return fixChat(ctx, system, user, temp)
+	}
+	st, err := ProofreadFile(context.Background(), chat, Params{Model: "m"}, in, out, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if st.FailedBatches == 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	if _, err := os.Stat(out); err != nil {
+		t.Fatal("output should be written")
 	}
 }

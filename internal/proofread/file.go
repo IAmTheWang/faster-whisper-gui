@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"faster-whisper-gui/internal/atomicfile"
@@ -111,12 +112,21 @@ func ProofreadFile(ctx context.Context, chat ChatFunc, p Params, inPath, outPath
 	if err != nil {
 		return Stats{}, err
 	}
+	if filepath.Clean(inPath) == filepath.Clean(outPath) {
+		return Stats{}, errors.New("output path must differ from the input path")
+	}
+	if si, err := os.Stat(inPath); err == nil {
+		if so, err := os.Stat(outPath); err == nil && os.SameFile(si, so) {
+			return Stats{}, errors.New("output path must differ from the input path")
+		}
+	}
 	cachePath := outPath + ".cache.json"
 	key := cacheKey(data, p.Model)
 
 	out, res, err := proofreadParsed(ctx, chat, f, loadCache(cachePath, key), onProgress)
 	if err != nil {
-		// Canceled: keep what finished so a rerun can resume. Best effort.
+		// Canceled: keep what finished so a rerun can resume. Deliberately
+		// best-effort: resume is only an optimisation.
 		if len(res.Done) > 0 {
 			_ = saveCache(cachePath, cacheFile{Key: key, Done: res.Done})
 		}
@@ -130,8 +140,10 @@ func ProofreadFile(ctx context.Context, chat ChatFunc, p Params, inPath, outPath
 	}
 	if res.Stats.FailedBatches == 0 {
 		_ = os.Remove(cachePath)
-	} else if err := saveCache(cachePath, cacheFile{Key: key, Done: res.Done}); err != nil {
-		return res.Stats, err
+	} else {
+		// Best effort: the output is already written and resume is only an
+		// optimisation; FailedBatches tells the caller the result is partial.
+		_ = saveCache(cachePath, cacheFile{Key: key, Done: res.Done})
 	}
 	return res.Stats, nil
 }
