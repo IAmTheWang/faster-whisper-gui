@@ -127,3 +127,39 @@ func TestHandleUpdateSettings_InvalidPathRejected(t *testing.T) {
 		t.Errorf("FfmpegPath after rejected update = %q, want still empty", got)
 	}
 }
+
+func TestPutSettingsOllamaTriState(t *testing.T) {
+	s := newTestServer(t)
+	if rr := putSettings(t, s, `{"ollamaUrl":"http://h:1","ollamaModel":"m","ollamaKeyEnv":"K"}`); rr.Code != 200 {
+		t.Fatalf("code %d: %s", rr.Code, rr.Body)
+	}
+	got := getSettings(t, s)
+	if got.OllamaURL != "http://h:1" || got.OllamaModel != "m" || got.OllamaKeyEnv != "K" || got.OllamaURLDefault != "http://localhost:11434" {
+		t.Fatalf("after store: %+v", got)
+	}
+	// absent leaves untouched
+	putSettings(t, s, `{"ollamaModel":"m2"}`)
+	got = getSettings(t, s)
+	if got.OllamaURL != "http://h:1" || got.OllamaModel != "m2" || got.OllamaKeyEnv != "K" {
+		t.Fatalf("after absent: %+v", got)
+	}
+	// "" clears
+	putSettings(t, s, `{"ollamaUrl":"","ollamaKeyEnv":""}`)
+	got = getSettings(t, s)
+	if got.OllamaURL != "" || got.OllamaKeyEnv != "" || got.OllamaModel != "m2" {
+		t.Fatalf("after clear: %+v", got)
+	}
+}
+
+func TestPutSettingsRejectsBadOllamaURL(t *testing.T) {
+	for _, u := range []string{"ftp://x", "javascript:1", "http://", "localhost:11434", "not a url"} {
+		s := newTestServer(t)
+		body, _ := json.Marshal(map[string]string{"ollamaUrl": u})
+		if rr := putSettings(t, s, string(body)); rr.Code != http.StatusBadRequest {
+			t.Errorf("%q: code %d, want 400", u, rr.Code)
+		}
+		if got := getSettings(t, s); got.OllamaURL != "" {
+			t.Errorf("%q: stored %q", u, got.OllamaURL)
+		}
+	}
+}

@@ -2,8 +2,12 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 
+	"faster-whisper-gui/internal/config"
 	"faster-whisper-gui/internal/fsbrowse"
 	"faster-whisper-gui/internal/settings"
 )
@@ -18,9 +22,14 @@ type settingsResponse struct {
 	ModelsDir       string `json:"modelsDir"`
 	DefaultVideoDir string `json:"defaultVideoDir"`
 
+	OllamaURL    string `json:"ollamaUrl"`
+	OllamaModel  string `json:"ollamaModel"`
+	OllamaKeyEnv string `json:"ollamaKeyEnv"`
+
 	FfmpegDefault     string `json:"ffmpegDefault"`
 	WhisperCliDefault string `json:"whisperCliDefault"`
 	ModelsDirDefault  string `json:"modelsDirDefault"`
+	OllamaURLDefault  string `json:"ollamaUrlDefault"`
 }
 
 func (s *Server) settingsResponse() settingsResponse {
@@ -31,9 +40,14 @@ func (s *Server) settingsResponse() settingsResponse {
 		ModelsDir:       p.ModelsDir,
 		DefaultVideoDir: p.DefaultVideoDir,
 
+		OllamaURL:    p.OllamaURL,
+		OllamaModel:  p.OllamaModel,
+		OllamaKeyEnv: p.OllamaKeyEnv,
+
 		FfmpegDefault:     s.Config.FfmpegPath,
 		WhisperCliDefault: s.Config.WhisperCliPath,
 		ModelsDirDefault:  s.Config.ModelsDir,
+		OllamaURLDefault:  config.DefaultOllamaURL,
 	}
 }
 
@@ -51,6 +65,9 @@ type updateSettingsRequest struct {
 	WhisperCliPath  *string `json:"whisperCliPath"`
 	ModelsDir       *string `json:"modelsDir"`
 	DefaultVideoDir *string `json:"defaultVideoDir"`
+	OllamaURL       *string `json:"ollamaUrl"`
+	OllamaModel     *string `json:"ollamaModel"`
+	OllamaKeyEnv    *string `json:"ollamaKeyEnv"`
 }
 
 // pathError marks a validation failure (the client's fault, 400) as opposed
@@ -78,6 +95,26 @@ func applyPath(dst *string, req *string, validate func(string) (string, error), 
 	return nil
 }
 
+// validateOllamaURL accepts only an http/https URL with a non-empty host and
+// returns it trimmed of surrounding spaces.
+func validateOllamaURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("scheme must be http or https")
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("URL has no host")
+	}
+	return raw, nil
+}
+
+// trimString is the validate func for free-text settings (no checks).
+func trimString(s string) (string, error) { return strings.TrimSpace(s), nil }
+
 // handleUpdateSettings validates and persists any fields present in the
 // request body, leaving fields not present untouched.
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +130,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			applyPath(&cur.WhisperCliPath, req.WhisperCliPath, fsbrowse.ValidateExeFile, "whisper-cli path"),
 			applyPath(&cur.ModelsDir, req.ModelsDir, fsbrowse.ValidateAbsDir, "models directory"),
 			applyPath(&cur.DefaultVideoDir, req.DefaultVideoDir, fsbrowse.ValidateAbsDir, "default media directory"),
+			applyPath(&cur.OllamaURL, req.OllamaURL, validateOllamaURL, "Ollama URL"),
+			applyPath(&cur.OllamaModel, req.OllamaModel, trimString, "Ollama model"),
+			applyPath(&cur.OllamaKeyEnv, req.OllamaKeyEnv, trimString, "Ollama key variable"),
 		)
 	})
 	if err != nil {
