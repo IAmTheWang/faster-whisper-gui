@@ -15,6 +15,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	mux.HandleFunc("GET /api/ollama/models", s.handleOllamaModels)
 	mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
+	mux.HandleFunc("POST /api/proofread", s.handleProofread)
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
 	mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.handleJobEvents)

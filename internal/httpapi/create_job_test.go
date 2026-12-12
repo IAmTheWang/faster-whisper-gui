@@ -60,6 +60,14 @@ func newCreateJobServer(t *testing.T) (*Server, string) {
 		ProbeDuration: func(context.Context, string) (time.Duration, error) { return time.Second, nil },
 		TmpDir:        cfg.TmpDir,
 		Engine:        blockingEngine{release},
+		// Keeps proofread jobs unfinished too.
+		ProofreadFile: func(ctx context.Context, _, _ string, _ func(done, total int)) (string, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return "", ctx.Err()
+		},
 	}, broker)
 	return NewServer(cfg, store, queue, broker), media
 }
