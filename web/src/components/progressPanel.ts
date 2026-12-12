@@ -361,6 +361,10 @@ export function mountProgressPanel(
       onDone: (data) => {
         applyDone(state, data)
         finish()
+        // The done event carries only the path: the proofreading summary or
+        // "proofreading skipped" warning is the job's message, which is only on
+        // the snapshot.
+        void sync(id, state)
       },
       onError: (data) => {
         applyError(state, data)

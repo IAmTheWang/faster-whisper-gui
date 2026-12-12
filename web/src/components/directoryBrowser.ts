@@ -384,6 +384,7 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
     // in flight for the old mode.
     currentEntries = []
     entriesByPath = new Map()
+    entryList.replaceChildren()
     renderSelection()
     if (currentPath) void navigate(currentPath)
     else loadDrives().catch((err) => renderListError(entryList, `Could not load drives: ${errMsg(err)}`))
