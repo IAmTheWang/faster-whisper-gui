@@ -180,3 +180,22 @@ func TestChatHonorsContextCancel(t *testing.T) {
 		t.Errorf("cancel not honored promptly")
 	}
 }
+
+func TestCheckModelUntaggedMatchesLatest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"a:latest"},{"name":"x:14b"}]}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Model: "a"}
+	if err := c.CheckModel(context.Background()); err != nil {
+		t.Fatalf("untagged a vs a:latest: %v", err)
+	}
+	c.Model = "x:7b"
+	if err := c.CheckModel(context.Background()); !errors.Is(err, ErrModelNotInstalled) {
+		t.Fatalf("x:7b must not match x:14b, err = %v", err)
+	}
+	c.Model = "x"
+	if err := c.CheckModel(context.Background()); !errors.Is(err, ErrModelNotInstalled) {
+		t.Fatalf("untagged x must not match x:14b, err = %v", err)
+	}
+}

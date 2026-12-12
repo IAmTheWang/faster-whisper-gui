@@ -181,7 +181,7 @@ func (c *Client) CheckModel(ctx context.Context) error {
 		return c.Ping(ctx)
 	}
 	for _, n := range names {
-		if n == c.Model {
+		if n == c.Model || (!strings.Contains(c.Model, ":") && n == c.Model+":latest") {
 			return nil
 		}
 	}
