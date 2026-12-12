@@ -119,12 +119,12 @@ func newPipeline(cfg *config.Config) job.Pipeline {
 		},
 		ProofreadBytes: func(ctx context.Context, src []byte, onProgress func(done, total int)) ([]byte, string, error) {
 			out, stats, err := proofread.ProofreadSRTBytes(ctx, newProofreadClient(cfg).Chat, src, onProgress)
-			return out, proofreadSummary(stats), err
+			return out, proofreadSummary(stats, err), err
 		},
 		ProofreadFile: func(ctx context.Context, inPath, outPath string, onProgress func(done, total int)) (string, error) {
 			c := newProofreadClient(cfg)
 			stats, err := proofread.ProofreadFile(ctx, c.Chat, proofread.Params{Model: c.Model}, inPath, outPath, onProgress)
-			return proofreadSummary(stats), err
+			return proofreadSummary(stats, err), err
 		},
 	}
 }
@@ -140,10 +140,15 @@ func newProofreadClient(cfg *config.Config) *proofread.Client {
 }
 
 // proofreadSummary renders stats as counts only (never subtitle text): it is
-// logged and shown to the user.
-func proofreadSummary(s proofread.Stats) string {
+// logged and shown to the user. It is logged at Info on success and Warn on
+// error (the error text itself is not logged here: the queue logs it).
+func proofreadSummary(s proofread.Stats, err error) string {
 	summary := fmt.Sprintf("cues=%d changed=%d rejected=%d failedBatches=%d", s.Cues, s.Changed, s.Rejected, s.FailedBatches)
-	slog.Info("proofread subtitles", "summary", summary)
+	if err != nil {
+		slog.Warn("proofread subtitles did not complete", "summary", summary)
+	} else {
+		slog.Info("proofread subtitles", "summary", summary)
+	}
 	return summary
 }
 

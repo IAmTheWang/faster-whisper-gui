@@ -152,7 +152,7 @@ func TestPutSettingsOllamaTriState(t *testing.T) {
 }
 
 func TestPutSettingsRejectsBadOllamaURL(t *testing.T) {
-	for _, u := range []string{"ftp://x", "javascript:1", "http://", "localhost:11434", "not a url"} {
+	for _, u := range []string{"ftp://x", "javascript:1", "http://", "localhost:11434", "not a url", "http://h:1/?x=1", "http://h:1/#f", "http://h:1?"} {
 		s := newTestServer(t)
 		body, _ := json.Marshal(map[string]string{"ollamaUrl": u})
 		if rr := putSettings(t, s, string(body)); rr.Code != http.StatusBadRequest {

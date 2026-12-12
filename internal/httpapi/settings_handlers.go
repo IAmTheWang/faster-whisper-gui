@@ -95,8 +95,8 @@ func applyPath(dst *string, req *string, validate func(string) (string, error), 
 	return nil
 }
 
-// validateOllamaURL accepts only an http/https URL with a non-empty host and
-// returns it trimmed of surrounding spaces.
+// validateOllamaURL accepts only an http/https URL with a non-empty host, no
+// credentials, query or fragment, and returns it trimmed of surrounding spaces.
 func validateOllamaURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -111,6 +111,9 @@ func validateOllamaURL(raw string) (string, error) {
 	}
 	if u.Hostname() == "" {
 		return "", fmt.Errorf("URL has no host")
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("URL must not contain a query or fragment")
 	}
 	return raw, nil
 }
