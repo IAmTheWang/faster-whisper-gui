@@ -6,7 +6,7 @@ A local, single-user subtitle transcription tool: Go backend + Vite/TypeScript f
 
 ## Prerequisites
 
-To build from source you need **Go 1.25+** and **[bun](https://bun.sh)** (the frontend's package manager, not npm), on Windows. To just run a built `faster-whisper-gui.exe`, neither is needed — only the three items below.
+To build from source you need **Go 1.26+** and **[bun](https://bun.sh)** (the frontend's package manager, not npm), on Windows. To just run a built `faster-whisper-gui.exe`, neither is needed — only the three items below.
 
 1. **whisper.cpp (CUDA build)**: download `whisper-cublas-<cuda-version>-bin-x64.zip` from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases) page (requires a matching NVIDIA CUDA driver already installed), then unzip `whisper-cli.exe` and its DLLs (`ggml*.dll`, `whisper.dll`, `ggml-cuda.dll`, and the CUDA runtime DLLs) into `bin/whisper/`.
 2. **ffmpeg**: download a Windows build of ffmpeg (including `ffmpeg.exe` + `ffprobe.exe`) into `bin/ffmpeg/`.
