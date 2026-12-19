@@ -6,7 +6,7 @@
 
 ## 准备工作
 
-从源码构建需要 **Go 1.25+** 和 **[bun](https://bun.sh)**（前端的包管理器，不是 npm），且仅限 Windows。如果只是运行已经构建好的 `faster-whisper-gui.exe`，这两样都不需要——只要下面三项。
+从源码构建需要 **Go 1.26+** 和 **[bun](https://bun.sh)**（前端的包管理器，不是 npm），且仅限 Windows。如果只是运行已经构建好的 `faster-whisper-gui.exe`，这两样都不需要——只要下面三项。
 
 1. **whisper.cpp（CUDA 版）**：从 [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases) 下载 `whisper-cublas-<cuda版本>-bin-x64.zip`（需要机器已装好匹配版本的 NVIDIA CUDA 驱动），解压后把 `whisper-cli.exe` 和相关 DLL（`ggml*.dll`、`whisper.dll`、`ggml-cuda.dll` 及 CUDA 运行时 DLL）放进 `bin/whisper/`。
 2. **ffmpeg**：下载 Windows 版 ffmpeg（含 `ffmpeg.exe` + `ffprobe.exe`），放进 `bin/ffmpeg/`。
