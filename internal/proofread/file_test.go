@@ -2,6 +2,8 @@ package proofread
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -178,7 +180,7 @@ func TestCacheDiscardsEntriesWithNewlines(t *testing.T) {
 	data := []byte(sampleSRT)
 	writeFile(t, in, sampleSRT)
 	// Craft a valid-key cache whose batch 0 contains a newline in one entry.
-	c := cacheFile{Key: cacheKey(data, "m"), Done: map[int]map[int]string{
+	c := cacheFile{Key: cacheKey(data, "m", ""), Done: map[int]map[int]string{
 		0: {0: "これは字幕の行です一\n悪い", 1: "これは字幕の行です二！"},
 	}}
 	if err := saveCache(out+".cache.json", c); err != nil {
@@ -220,7 +222,7 @@ func TestProofreadSRTBytesKeepsUnchangedMultiLineCue(t *testing.T) {
 			return "これは字幕の 行です一" // same as joined original
 		}), nil
 	}
-	out, st, err := ProofreadSRTBytes(context.Background(), chat, []byte(src), nil)
+	out, st, err := ProofreadSRTBytes(context.Background(), chat, []byte(src), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,5 +289,100 @@ func TestProofreadFileSidecarSaveFailureIsNotFatal(t *testing.T) {
 	}
 	if _, err := os.Stat(out); err != nil {
 		t.Fatal("output should be written")
+	}
+}
+
+func TestCacheKeyWithoutRulesIsUnchanged(t *testing.T) {
+	// The key as computed before extra rules existed. Empty (or blank) rules
+	// must reproduce it exactly so existing sidecars stay valid.
+	data := []byte("x")
+	h := sha256.New()
+	h.Write(data)
+	h.Write([]byte{0})
+	h.Write([]byte("m"))
+	h.Write([]byte{0})
+	h.Write([]byte(PromptVersion))
+	old := hex.EncodeToString(h.Sum(nil))
+	for _, r := range []string{"", " \n\r\n\t"} {
+		if got := cacheKey(data, "m", r); got != old {
+			t.Errorf("cacheKey with rules %q = %s, want the previous key %s", r, got, old)
+		}
+	}
+	if PromptVersion != "1" {
+		t.Errorf("PromptVersion = %q; adding rules must not bump it", PromptVersion)
+	}
+}
+
+func TestCacheKeyDependsOnRules(t *testing.T) {
+	data := []byte("x")
+	none := cacheKey(data, "m", "")
+	a := cacheKey(data, "m", "人名はひらがなで")
+	b := cacheKey(data, "m", "人名はカタカナで")
+	if a == none || b == none || a == b {
+		t.Errorf("keys must differ per rules: none=%s a=%s b=%s", none, a, b)
+	}
+	// Whitespace-only differences do not change the effective prompt, so the
+	// key stays the same.
+	if got := cacheKey(data, "m", "  人名はひらがなで \r\n\n"); got != a {
+		t.Errorf("normalization-equivalent rules produced a different key")
+	}
+}
+
+func TestCacheIgnoredWhenRulesChange(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "a.srt"), filepath.Join(dir, "a.fixed.srt")
+	writeFile(t, in, bigSRT(BatchSize+5))
+	chat1 := func(ctx context.Context, system, user string, temp float64) (string, error) {
+		if ids := idsIn(user); ids[0] >= BatchSize {
+			return "", errors.New("boom")
+		}
+		return fixChat(ctx, system, user, temp)
+	}
+	if _, err := ProofreadFile(context.Background(), chat1, Params{Model: "m", Rules: "人名はひらがなで"}, in, out, nil); err != nil {
+		t.Fatal(err)
+	}
+	count := func(rules string) int {
+		calls := 0
+		chat := func(ctx context.Context, system, user string, temp float64) (string, error) {
+			calls++
+			if !strings.HasSuffix(system, rulesSuffix(rules)) {
+				t.Errorf("system prompt does not end with the rules suffix for %q", rules)
+			}
+			return fixChat(ctx, system, user, temp)
+		}
+		if _, err := ProofreadFile(context.Background(), chat, Params{Model: "m", Rules: rules}, in, out, nil); err != nil {
+			t.Fatal(err)
+		}
+		return calls
+	}
+	if got := count("人名はカタカナで"); got != 2 {
+		t.Fatalf("changed rules: expected both batches redone, got %d calls", got)
+	}
+}
+
+func TestCacheReusedWhenRulesSame(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "a.srt"), filepath.Join(dir, "a.fixed.srt")
+	writeFile(t, in, bigSRT(BatchSize+5))
+	p := Params{Model: "m", Rules: "人名はひらがなで"}
+	chat1 := func(ctx context.Context, system, user string, temp float64) (string, error) {
+		if ids := idsIn(user); ids[0] >= BatchSize {
+			return "", errors.New("boom")
+		}
+		return fixChat(ctx, system, user, temp)
+	}
+	if _, err := ProofreadFile(context.Background(), chat1, p, in, out, nil); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	chat2 := func(ctx context.Context, system, user string, temp float64) (string, error) {
+		calls++
+		return fixChat(ctx, system, user, temp)
+	}
+	if _, err := ProofreadFile(context.Background(), chat2, p, in, out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected only the failed batch redone, got %d calls", calls)
 	}
 }

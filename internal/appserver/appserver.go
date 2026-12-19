@@ -118,12 +118,12 @@ func newPipeline(cfg *config.Config) job.Pipeline {
 			return err
 		},
 		ProofreadBytes: func(ctx context.Context, src []byte, onProgress func(done, total int)) ([]byte, string, error) {
-			out, stats, err := proofread.ProofreadSRTBytes(ctx, newProofreadClient(cfg).Chat, src, onProgress)
+			out, stats, err := proofread.ProofreadSRTBytes(ctx, newProofreadClient(cfg).Chat, src, cfg.EffectiveProofreadRules(), onProgress)
 			return out, proofreadSummary(stats, err), err
 		},
 		ProofreadFile: func(ctx context.Context, inPath, outPath string, onProgress func(done, total int)) (string, error) {
 			c := newProofreadClient(cfg)
-			stats, err := proofread.ProofreadFile(ctx, c.Chat, proofread.Params{Model: c.Model}, inPath, outPath, onProgress)
+			stats, err := proofread.ProofreadFile(ctx, c.Chat, proofread.Params{Model: c.Model, Rules: cfg.EffectiveProofreadRules()}, inPath, outPath, onProgress)
 			return proofreadSummary(stats, err), err
 		},
 	}

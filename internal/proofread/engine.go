@@ -32,6 +32,33 @@ const SystemPrompt = "あなたは日本語字幕の校正者です。音声認�
 	"出力はJSONのみ: {\"items\":[{\"id\":番号,\"text\":\"修正後\"}]}\n" +
 	"[文脈]と付いた行は参考用で、出力に含めない。"
 
+// rulesHeader introduces the user's extra rules in the system prompt, exactly
+// as the reference script's --rule option does.
+const rulesHeader = "\n\n追加ルール:\n"
+
+// rulesSuffix renders the user's extra proofreading rules (one per line) as
+// the text appended to SystemPrompt: rulesHeader plus one "- line" per
+// non-empty trimmed line. It is "" when there are no rules, so the prompt is
+// then byte-identical to SystemPrompt.
+func rulesSuffix(rules string) string {
+	var lines []string
+	for _, l := range strings.Split(rules, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, "- "+l)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return rulesHeader + strings.Join(lines, "\n")
+}
+
+// SystemPromptWithRules returns SystemPrompt followed by the user's extra
+// rules (see rulesSuffix). With no rules it is exactly SystemPrompt.
+func SystemPromptWithRules(rules string) string {
+	return SystemPrompt + rulesSuffix(rules)
+}
+
 // retryPause is the wait after a failed attempt; a variable so tests can
 // zero it.
 var retryPause = 2 * time.Second
@@ -70,12 +97,14 @@ func BuildUser(texts []string, lo, hi int) string {
 	return strings.Join(lines, "\n")
 }
 
-// Run proofreads texts batch by batch. done holds prior results (batch
+// Run proofreads texts batch by batch. rules are the user's extra proofreading
+// rules (one per line, may be empty) appended to the system prompt. done holds prior results (batch
 // start -> id -> text) that are reused without calling chat. onProgress, if
 // non-nil, is called after every batch. A canceled context returns
 // ctx.Err(). Failed batches keep their original text and are counted in
 // Stats.FailedBatches; nothing in the returned error or stats carries text.
-func Run(ctx context.Context, chat ChatFunc, texts []string, done map[int]map[int]string, onProgress func(batchesDone, batches int)) (Result, error) {
+func Run(ctx context.Context, chat ChatFunc, texts []string, rules string, done map[int]map[int]string, onProgress func(batchesDone, batches int)) (Result, error) {
+	system := SystemPromptWithRules(rules)
 	res := Result{
 		Texts: append([]string(nil), texts...),
 		Done:  map[int]map[int]string{},
@@ -94,7 +123,7 @@ func Run(ctx context.Context, chat ChatFunc, texts []string, done map[int]map[in
 		got, ok := done[lo]
 		if !ok || !coversRange(got, lo, hi) {
 			var err error
-			got, err = proofBatch(ctx, chat, texts, lo, hi)
+			got, err = proofBatch(ctx, chat, system, texts, lo, hi)
 			if err != nil {
 				return res, err
 			}
@@ -139,14 +168,14 @@ func coversRange(m map[int]string, lo, hi int) bool {
 
 // proofBatch tries the whole range, then (if larger than SplitSize) groups of
 // SplitSize, all-or-nothing. A nil map with nil error means the batch failed.
-func proofBatch(ctx context.Context, chat ChatFunc, texts []string, lo, hi int) (map[int]string, error) {
-	res, err := attempt(ctx, chat, texts, lo, hi)
+func proofBatch(ctx context.Context, chat ChatFunc, system string, texts []string, lo, hi int) (map[int]string, error) {
+	res, err := attempt(ctx, chat, system, texts, lo, hi)
 	if err != nil || res != nil || hi-lo <= SplitSize {
 		return res, err
 	}
 	all := map[int]string{}
 	for s := lo; s < hi; s += SplitSize {
-		part, err := attempt(ctx, chat, texts, s, min(s+SplitSize, hi))
+		part, err := attempt(ctx, chat, system, texts, s, min(s+SplitSize, hi))
 		if err != nil || part == nil {
 			return nil, err
 		}
@@ -160,10 +189,10 @@ func proofBatch(ctx context.Context, chat ChatFunc, texts []string, lo, hi int) 
 // attempt asks the model about [lo,hi) up to Retries times with a rising
 // temperature. It returns (nil, nil) when every try failed and a non-nil
 // error only for context cancellation.
-func attempt(ctx context.Context, chat ChatFunc, texts []string, lo, hi int) (map[int]string, error) {
+func attempt(ctx context.Context, chat ChatFunc, system string, texts []string, lo, hi int) (map[int]string, error) {
 	user := BuildUser(texts, lo, hi)
 	for t := 0; t < Retries; t++ {
-		out, err := chat(ctx, SystemPrompt, user, 0.1+0.3*float64(t))
+		out, err := chat(ctx, system, user, 0.1+0.3*float64(t))
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}

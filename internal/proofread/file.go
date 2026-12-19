@@ -18,6 +18,9 @@ import (
 // therefore the validity of cached results.
 type Params struct {
 	Model string
+	// Rules are the user's extra proofreading rules (one per line, may be
+	// empty). They change the system prompt, so they are part of the cache key.
+	Rules string
 }
 
 // cacheFile is the sidecar format: results of completed batches, valid only
@@ -27,13 +30,21 @@ type cacheFile struct {
 	Done map[int]map[int]string `json:"done"`
 }
 
-func cacheKey(input []byte, model string) string {
+// cacheKey identifies the exact input, model, prompt version and extra rules a
+// cache entry is valid for. The rules are hashed in their normalized form (the
+// appended prompt suffix) and only when there are any, so without rules the
+// key is exactly what it was before rules existed and old caches stay valid.
+func cacheKey(input []byte, model, rules string) string {
 	h := sha256.New()
 	h.Write(input)
 	h.Write([]byte{0})
 	h.Write([]byte(model))
 	h.Write([]byte{0})
 	h.Write([]byte(PromptVersion))
+	if suffix := rulesSuffix(rules); suffix != "" {
+		h.Write([]byte{0})
+		h.Write([]byte(suffix))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -76,12 +87,12 @@ func saveCache(path string, c cacheFile) error {
 
 // proofreadParsed runs the engine over f and returns the new file contents.
 // Only cues whose text changed are rewritten (as one line).
-func proofreadParsed(ctx context.Context, chat ChatFunc, f File, done map[int]map[int]string, onProgress func(done, total int)) (File, Result, error) {
+func proofreadParsed(ctx context.Context, chat ChatFunc, f File, rules string, done map[int]map[int]string, onProgress func(done, total int)) (File, Result, error) {
 	texts := make([]string, len(f.Cues))
 	for i, c := range f.Cues {
 		texts[i] = c.Text()
 	}
-	res, err := Run(ctx, chat, texts, done, onProgress)
+	res, err := Run(ctx, chat, texts, rules, done, onProgress)
 	if err != nil {
 		return f, res, err
 	}
@@ -100,7 +111,7 @@ var errAllFailed = errors.New("proofreading failed for every batch; is the model
 
 // ProofreadFile proofreads inPath and writes the result to outPath
 // atomically. Progress is kept in outPath+".cache.json" so a rerun on the
-// same input, model and prompt version redoes only failed batches; the
+// same input, model, rules and prompt version redoes only failed batches; the
 // sidecar is removed only when no batch failed. inPath is never modified.
 // When every batch failed nothing is written.
 func ProofreadFile(ctx context.Context, chat ChatFunc, p Params, inPath, outPath string, onProgress func(done, total int)) (Stats, error) {
@@ -121,9 +132,9 @@ func ProofreadFile(ctx context.Context, chat ChatFunc, p Params, inPath, outPath
 		}
 	}
 	cachePath := outPath + ".cache.json"
-	key := cacheKey(data, p.Model)
+	key := cacheKey(data, p.Model, p.Rules)
 
-	out, res, err := proofreadParsed(ctx, chat, f, loadCache(cachePath, key), onProgress)
+	out, res, err := proofreadParsed(ctx, chat, f, p.Rules, loadCache(cachePath, key), onProgress)
 	if err != nil {
 		// Canceled: keep what finished so a rerun can resume. Deliberately
 		// best-effort: resume is only an optimisation.
@@ -150,13 +161,14 @@ func ProofreadFile(ctx context.Context, chat ChatFunc, p Params, inPath, outPath
 
 // ProofreadSRTBytes proofreads SRT data in memory without any cache. Only
 // changed cues are rewritten (as one line); everything else, including the
-// BOM, line endings and trailing newline, is preserved.
-func ProofreadSRTBytes(ctx context.Context, chat ChatFunc, src []byte, onProgress func(done, total int)) ([]byte, Stats, error) {
+// BOM, line endings and trailing newline, is preserved. rules are the user's
+// extra proofreading rules (may be empty).
+func ProofreadSRTBytes(ctx context.Context, chat ChatFunc, src []byte, rules string, onProgress func(done, total int)) ([]byte, Stats, error) {
 	f, err := ParseSRT(src)
 	if err != nil {
 		return nil, Stats{}, err
 	}
-	out, res, err := proofreadParsed(ctx, chat, f, nil, onProgress)
+	out, res, err := proofreadParsed(ctx, chat, f, rules, nil, onProgress)
 	if err != nil {
 		return nil, res.Stats, err
 	}

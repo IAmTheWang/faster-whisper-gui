@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -61,7 +64,7 @@ func TestRunAppliesEdits(t *testing.T) {
 		}), nil
 	}
 	var prog [][2]int
-	res, err := Run(context.Background(), chat, texts, nil, func(d, n int) { prog = append(prog, [2]int{d, n}) })
+	res, err := Run(context.Background(), chat, texts, "", nil, func(d, n int) { prog = append(prog, [2]int{d, n}) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +93,7 @@ func TestRunRejectsLargeRewrite(t *testing.T) {
 			return texts[id]
 		}), nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +113,7 @@ func TestRunIdMismatchRetriesThenSplits(t *testing.T) {
 		}
 		return reply(ids, func(id int) string { return texts[id] }), nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +133,7 @@ func TestRunGarbageKeysFailsBatchKeepsOriginal(t *testing.T) {
 	chat := func(_ context.Context, _, _ string, _ float64) (string, error) {
 		return `{"items":[{"":"x","id}:18,":"y"},{"id":1},{"id":"a","text":5},null,7,{"id":2,"text":null}]}`, nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +154,7 @@ func TestRunNonJSONAndWrongShapes(t *testing.T) {
 	texts := mkTexts(2)
 	for _, r := range []string{"", "hello", "[]", `{"items":3}`, `{"items":null}`, `{"items":{}}`, "{"} {
 		chat := func(_ context.Context, _, _ string, _ float64) (string, error) { return r, nil }
-		res, err := Run(context.Background(), chat, texts, nil, nil)
+		res, err := Run(context.Background(), chat, texts, "", nil, nil)
 		if err != nil || res.Stats.FailedBatches != 1 {
 			t.Fatalf("%q: %v %+v", r, err, res.Stats)
 		}
@@ -168,7 +171,7 @@ func TestRunEmptyTextKeepsOriginal(t *testing.T) {
 			return texts[id]
 		}), nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +187,7 @@ func TestRunTemperatureRisesOnRetry(t *testing.T) {
 		temps = append(temps, temp)
 		return "nope", nil
 	}
-	if _, err := Run(context.Background(), chat, texts, nil, nil); err != nil {
+	if _, err := Run(context.Background(), chat, texts, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := []float64{0.1, 0.4, 0.7}
@@ -205,7 +208,7 @@ func TestRunUsesCachedBatch(t *testing.T) {
 		t.Fatal("chat called")
 		return "", nil
 	}
-	res, err := Run(context.Background(), chat, texts, done, nil)
+	res, err := Run(context.Background(), chat, texts, "", done, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +226,7 @@ func TestRunCancel(t *testing.T) {
 		cancel()
 		return reply(idsIn(user), func(id int) string { return texts[id] }), nil
 	}
-	_, err := Run(ctx, chat, texts, nil, nil)
+	_, err := Run(ctx, chat, texts, "", nil, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
 	}
@@ -241,7 +244,7 @@ func TestRunCancelStopsRetrying(t *testing.T) {
 		cancel()
 		return "", context.Canceled
 	}
-	_, err := Run(ctx, chat, texts, nil, nil)
+	_, err := Run(ctx, chat, texts, "", nil, nil)
 	if !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("%v %d", err, calls)
 	}
@@ -252,7 +255,7 @@ func TestRunChatErrorIsFailedAttemptWithoutText(t *testing.T) {
 	chat := func(context.Context, string, string, float64) (string, error) {
 		return "", fmt.Errorf("boom")
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil || res.Stats.FailedBatches != 1 {
 		t.Fatalf("%v %+v", err, res.Stats)
 	}
@@ -263,7 +266,7 @@ func TestRunNewlineInReplyFailsBatch(t *testing.T) {
 	chat := func(_ context.Context, _, user string, _ float64) (string, error) {
 		return reply(idsIn(user), func(id int) string { return texts[id] + "\n続き" }), nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +280,7 @@ func TestRunToleratesFencesAndStringIds(t *testing.T) {
 	chat := func(context.Context, string, string, float64) (string, error) {
 		return "```json\n{\"items\":[{\"id\":\"0\",\"text\":\"" + texts[0] + "\"},{\"id\":1.0,\"text\":\"" + texts[1] + "\"}]}\n```", nil
 	}
-	res, err := Run(context.Background(), chat, texts, nil, nil)
+	res, err := Run(context.Background(), chat, texts, "", nil, nil)
 	if err != nil || res.Stats.FailedBatches != 0 {
 		t.Fatalf("%v %+v", err, res.Stats)
 	}
@@ -289,5 +292,89 @@ func TestBuildUserFormat(t *testing.T) {
 	want := "[文脈] a\n[文脈] b\n2\tc\n3\td\n[文脈] e\n[文脈] f"
 	if got != want {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSystemPromptWithRulesFormat(t *testing.T) {
+	// No rules (or only blank ones) leave the prompt byte-identical.
+	for _, r := range []string{"", "\n", "  \r\n \t\n"} {
+		if got := SystemPromptWithRules(r); got != SystemPrompt {
+			t.Errorf("rules %q changed the prompt: %q", r, got)
+		}
+	}
+	// Same format as the reference script's --rule: header, then "- rule" lines;
+	// blank lines are skipped and lines trimmed (CRLF tolerated).
+	got := SystemPromptWithRules("  人名はひらがなで書く \r\n\n句読点を足さない\n")
+	want := SystemPrompt + "\n\n追加ルール:\n- 人名はひらがなで書く\n- 句読点を足さない"
+	if got != want {
+		t.Errorf("prompt = %q, want %q", got, want)
+	}
+}
+
+// fakeOllama records the system prompt of every chat request and answers
+// with an unchanged item for every id in the user prompt.
+func fakeOllama(t *testing.T) (*Client, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var systems []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct{ Role, Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var user string
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				mu.Lock()
+				systems = append(systems, m.Content)
+				mu.Unlock()
+			case "user":
+				user = m.Content
+			}
+		}
+		text := map[int]string{}
+		for _, ln := range strings.Split(user, "\n") {
+			if i := strings.Index(ln, "\t"); i > 0 && !strings.HasPrefix(ln, "[文脈] ") {
+				text[mustAtoi(ln[:i])] = ln[i+1:]
+			}
+		}
+		content := reply(idsIn(user), func(id int) string { return text[id] })
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return &Client{BaseURL: srv.URL, Model: "m"}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), systems...)
+	}
+}
+
+func TestRunSendsRulesInSystemPrompt(t *testing.T) {
+	texts := mkTexts(3)
+	c, systems := fakeOllama(t)
+	if _, err := Run(context.Background(), c.Chat, texts, "Always write person names in hiragana\n人名はひらがなで", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := systems()
+	if len(got) != 1 {
+		t.Fatalf("system prompts seen = %d, want 1", len(got))
+	}
+	want := SystemPrompt + "\n\n追加ルール:\n- Always write person names in hiragana\n- 人名はひらがなで"
+	if got[0] != want {
+		t.Errorf("system prompt = %q, want %q", got[0], want)
+	}
+}
+
+func TestRunWithoutRulesSendsOriginalPrompt(t *testing.T) {
+	c, systems := fakeOllama(t)
+	if _, err := Run(context.Background(), c.Chat, mkTexts(3), " \n\n", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := systems()
+	if len(got) != 1 || got[0] != SystemPrompt {
+		t.Errorf("system prompts = %q, want exactly the unmodified SystemPrompt", got)
 	}
 }
