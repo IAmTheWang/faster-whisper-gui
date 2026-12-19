@@ -24,6 +24,15 @@ type Paths struct {
 	WhisperCliPath  string `json:"whisperCliPath,omitempty"`
 	ModelsDir       string `json:"modelsDir,omitempty"`
 	DefaultVideoDir string `json:"defaultVideoDir,omitempty"`
+
+	// Ollama (LLM proofreading) settings. OllamaKeyEnv is the NAME of an
+	// environment variable holding the API key; the key itself is never stored.
+	OllamaURL    string `json:"ollamaUrl,omitempty"`
+	OllamaModel  string `json:"ollamaModel,omitempty"`
+	OllamaKeyEnv string `json:"ollamaKeyEnv,omitempty"`
+	// ProofreadRules is free-form extra proofreading rules, one per line,
+	// appended to the LLM's system prompt (empty = none).
+	ProofreadRules string `json:"proofreadRules,omitempty"`
 }
 
 // Store is a concurrency-safe holder for Paths, backed by a JSON file on

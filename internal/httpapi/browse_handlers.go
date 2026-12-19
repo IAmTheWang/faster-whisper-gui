@@ -24,6 +24,7 @@ func (s *Server) handleDrives(w http.ResponseWriter, r *http.Request) {
 //   - "" / "media" (default): video/audio files — the original media-picker behavior.
 //   - "exe": .exe files — used by the Settings panel to browse for
 //     ffmpeg.exe/whisper-cli.exe.
+//   - "srt": .srt files, tagged "subtitle" — used by the proofread picker.
 //   - "dir": no files at all — used by the Settings panel to browse for the
 //     models directory, where there's nothing to click within a directory.
 func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +46,13 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 		listing, err = fsbrowse.ListFiltered(dir, func(name string) string {
 			if fsbrowse.IsExeFile(name) {
 				return "file"
+			}
+			return ""
+		})
+	case "srt":
+		listing, err = fsbrowse.ListFiltered(dir, func(name string) string {
+			if fsbrowse.IsSRTFile(name) {
+				return "subtitle"
 			}
 			return ""
 		})

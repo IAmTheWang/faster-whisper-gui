@@ -1,0 +1,9 @@
+# Go source and module files are always checked out with LF, whatever
+# core.autocrlf says. GitHub's Windows runners (and Git for Windows by default)
+# check out with core.autocrlf=true, i.e. CRLF, and then
+#   - `gofmt -l .` lists every .go file as unformatted, and
+#   - `go mod tidy -diff` reports go.sum/go.mod as out of date,
+# so the CI `gofmt` and `go.mod is tidy` steps fail on a perfectly formatted tree.
+*.go   text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf

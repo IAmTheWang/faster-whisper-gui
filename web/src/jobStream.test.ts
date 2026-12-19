@@ -213,4 +213,14 @@ describe('payload guards', () => {
     expect(parseFrame(JSON.stringify({ data: 1 }))).toBeNull()
     expect(parseFrame(undefined)).toBeNull()
   })
+
+  it('jobStream accepts a proofreading progress event', () => {
+    const data = { stage: 'proofreading', percent: 10, message: 'Proofreading 1/10' }
+    expect(isProgressData(data)).toBe(true)
+    const { stream, sources } = setup()
+    const h = { onProgress: vi.fn() }
+    stream.subscribe('a', h)
+    sources[0]!.frame('progress', 'a', data)
+    expect(h.onProgress).toHaveBeenCalledWith(data)
+  })
 })
