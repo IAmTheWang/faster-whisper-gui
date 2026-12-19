@@ -146,6 +146,38 @@ func (c *Config) EffectiveDefaultVideoDir() string {
 	return c.Settings.Get().DefaultVideoDir
 }
 
+// DefaultOllamaURL is the Ollama server address used when none is configured.
+const DefaultOllamaURL = "http://localhost:11434"
+
+// EffectiveOllamaURL returns the configured Ollama base URL, else the default.
+func (c *Config) EffectiveOllamaURL() string {
+	if u := c.Settings.Get().OllamaURL; u != "" {
+		return u
+	}
+	return DefaultOllamaURL
+}
+
+// EffectiveOllamaModel returns the configured Ollama model name, or "".
+func (c *Config) EffectiveOllamaModel() string {
+	return c.Settings.Get().OllamaModel
+}
+
+// EffectiveProofreadRules returns the user's extra proofreading rules (one per
+// line), or "" when none are set.
+func (c *Config) EffectiveProofreadRules() string {
+	return c.Settings.Get().ProofreadRules
+}
+
+// EffectiveOllamaAPIKey returns the value of the environment variable named by
+// the OllamaKeyEnv setting, or "" when unset. The key itself is never stored.
+func (c *Config) EffectiveOllamaAPIKey() string {
+	name := c.Settings.Get().OllamaKeyEnv
+	if name == "" {
+		return ""
+	}
+	return os.Getenv(name)
+}
+
 // scratchSubtitleRe matches the scratch subtitle internal/job has whisper-cli
 // write into tmp/ (<job id>.srt, where a job id is 8 random bytes in lower-case
 // hex — see job.newJobID) before moving it next to the media.

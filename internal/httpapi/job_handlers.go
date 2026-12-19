@@ -23,6 +23,7 @@ type createJobRequest struct {
 	OutputDir  string `json:"outputDir,omitempty"`
 	MaxLen     int    `json:"maxLen,omitempty"`
 	MaxContext int    `json:"maxContext,omitempty"`
+	Proofread  bool   `json:"proofread,omitempty"`
 }
 
 var languageCodeRE = regexp.MustCompile(`^(auto|[a-z]{2,3})$`)
@@ -32,6 +33,9 @@ var languageCodeRE = regexp.MustCompile(`^(auto|[a-z]{2,3})$`)
 func validateJobOptions(req createJobRequest) error {
 	if req.Language != "" && !languageCodeRE.MatchString(req.Language) {
 		return fmt.Errorf("invalid language %q", req.Language)
+	}
+	if req.Proofread && req.Language != "ja" {
+		return fmt.Errorf("proofreading is only available for Japanese")
 	}
 	if req.MaxLen < 0 || req.MaxLen > 1000 {
 		return fmt.Errorf("maxLen must be between 0 and 1000")
@@ -127,13 +131,38 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		OutputDir:  outputDir,
 		MaxLen:     req.MaxLen,
 		MaxContext: req.MaxContext,
+		Proofread:  req.Proofread,
 	}
 
-	srtPath := job.OutputPrefix(jobReq) + ".srt"
+	if req.Proofread {
+		// Fail now rather than after a long transcription: the LLM pass would
+		// only surface a missing server or model at the very end.
+		if err := s.preflightOllama(r.Context()); err != nil {
+			writeErrorMsg(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	s.submitJob(w, jobReq)
+}
+
+// submitJob runs the checks shared by every entry point once the request is
+// validated — the target subtitle is not claimed by another unfinished job
+// and is writable — then enqueues it and writes the response. The queue's own
+// check in Submit stays the authority; the loop here is the friendlier fast
+// path with a clearer message.
+func (s *Server) submitJob(w http.ResponseWriter, jobReq job.Request) {
+	srtPath := job.OutputPath(jobReq)
+
 	// Two unfinished jobs writing the same .srt would silently clobber each
 	// other; refuse the second one up front.
 	for _, other := range s.Store.List() {
-		if !other.Status.IsTerminal() && strings.EqualFold(job.OutputPrefix(other.Request)+".srt", srtPath) {
+		if other.Status.IsTerminal() {
+			continue
+		}
+		// An unfinished proofread job is also reading its input, so that file
+		// is busy as somebody else's output target too.
+		if strings.EqualFold(job.OutputPath(other.Request), srtPath) ||
+			(other.Request.Kind == job.KindProofread && strings.EqualFold(filepath.Clean(other.Request.InputPath), srtPath)) {
 			writeErrorMsg(w, http.StatusConflict, "another unfinished job is already writing "+srtPath)
 			return
 		}
