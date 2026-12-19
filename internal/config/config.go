@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"faster-whisper-gui/internal/settings"
@@ -145,12 +146,50 @@ func (c *Config) EffectiveDefaultVideoDir() string {
 	return c.Settings.Get().DefaultVideoDir
 }
 
-// CleanTmpDir removes leftover scratch WAVs from a previous run that crashed
-// before its own cleanup ran (internal/job's queue otherwise removes each
-// job's temp WAV itself on both success and failure). Only top-level *.wav
-// files are touched — a mistaken -root pointing at a directory whose "tmp"
-// holds someone's other files must not wipe them — and a file that can't be
-// removed (still locked) doesn't stop the rest: the errors are joined.
+// DefaultOllamaURL is the Ollama server address used when none is configured.
+const DefaultOllamaURL = "http://localhost:11434"
+
+// EffectiveOllamaURL returns the configured Ollama base URL, else the default.
+func (c *Config) EffectiveOllamaURL() string {
+	if u := c.Settings.Get().OllamaURL; u != "" {
+		return u
+	}
+	return DefaultOllamaURL
+}
+
+// EffectiveOllamaModel returns the configured Ollama model name, or "".
+func (c *Config) EffectiveOllamaModel() string {
+	return c.Settings.Get().OllamaModel
+}
+
+// EffectiveProofreadRules returns the user's extra proofreading rules (one per
+// line), or "" when none are set.
+func (c *Config) EffectiveProofreadRules() string {
+	return c.Settings.Get().ProofreadRules
+}
+
+// EffectiveOllamaAPIKey returns the value of the environment variable named by
+// the OllamaKeyEnv setting, or "" when unset. The key itself is never stored.
+func (c *Config) EffectiveOllamaAPIKey() string {
+	name := c.Settings.Get().OllamaKeyEnv
+	if name == "" {
+		return ""
+	}
+	return os.Getenv(name)
+}
+
+// scratchSubtitleRe matches the scratch subtitle internal/job has whisper-cli
+// write into tmp/ (<job id>.srt, where a job id is 8 random bytes in lower-case
+// hex — see job.newJobID) before moving it next to the media.
+var scratchSubtitleRe = regexp.MustCompile(`^[0-9a-f]{16}\.srt$`)
+
+// CleanTmpDir removes leftovers from a previous run that crashed before its own
+// cleanup ran (internal/job's queue otherwise removes each job's scratch WAV and
+// scratch subtitle itself on both success and failure). Only top-level *.wav
+// files and job-id-named *.srt files are touched — a mistaken -root pointing at
+// a directory whose "tmp" holds someone's other files (their own subtitles
+// included) must not wipe them — and a file that can't be removed (still
+// locked) doesn't stop the rest: the errors are joined.
 func (c *Config) CleanTmpDir() error {
 	entries, err := os.ReadDir(c.TmpDir)
 	if err != nil {
@@ -158,7 +197,10 @@ func (c *Config) CleanTmpDir() error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".wav") {
+		if e.IsDir() {
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(e.Name()), ".wav") && !scratchSubtitleRe.MatchString(e.Name()) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(c.TmpDir, e.Name())); err != nil {

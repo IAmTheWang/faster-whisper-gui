@@ -3,6 +3,7 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -150,5 +151,30 @@ func TestUpdateErrorWritesNothing(t *testing.T) {
 	}
 	if _, statErr := os.Stat(path); statErr == nil {
 		t.Fatal("failed Update must not create settings.json")
+	}
+}
+
+func TestSettingsRoundTripOllamaFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Paths{OllamaURL: "http://box:11434", OllamaModel: "qwen2.5:7b", OllamaKeyEnv: "MY_KEY", ProofreadRules: "rule one\nrule two"}
+	if err := s.Set(want); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get(); got != want {
+		t.Fatalf("reloaded = %+v, want %+v", got, want)
+	}
+	data, _ := os.ReadFile(path)
+	for _, k := range []string{`"ollamaUrl"`, `"ollamaModel"`, `"ollamaKeyEnv"`, `"proofreadRules"`} {
+		if !strings.Contains(string(data), k) {
+			t.Errorf("settings.json missing %s: %s", k, data)
+		}
 	}
 }

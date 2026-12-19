@@ -2,8 +2,13 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
+	"unicode"
 
+	"faster-whisper-gui/internal/config"
 	"faster-whisper-gui/internal/fsbrowse"
 	"faster-whisper-gui/internal/settings"
 )
@@ -18,9 +23,16 @@ type settingsResponse struct {
 	ModelsDir       string `json:"modelsDir"`
 	DefaultVideoDir string `json:"defaultVideoDir"`
 
+	OllamaURL    string `json:"ollamaUrl"`
+	OllamaModel  string `json:"ollamaModel"`
+	OllamaKeyEnv string `json:"ollamaKeyEnv"`
+
+	ProofreadRules string `json:"proofreadRules"`
+
 	FfmpegDefault     string `json:"ffmpegDefault"`
 	WhisperCliDefault string `json:"whisperCliDefault"`
 	ModelsDirDefault  string `json:"modelsDirDefault"`
+	OllamaURLDefault  string `json:"ollamaUrlDefault"`
 }
 
 func (s *Server) settingsResponse() settingsResponse {
@@ -31,9 +43,16 @@ func (s *Server) settingsResponse() settingsResponse {
 		ModelsDir:       p.ModelsDir,
 		DefaultVideoDir: p.DefaultVideoDir,
 
+		OllamaURL:    p.OllamaURL,
+		OllamaModel:  p.OllamaModel,
+		OllamaKeyEnv: p.OllamaKeyEnv,
+
+		ProofreadRules: p.ProofreadRules,
+
 		FfmpegDefault:     s.Config.FfmpegPath,
 		WhisperCliDefault: s.Config.WhisperCliPath,
 		ModelsDirDefault:  s.Config.ModelsDir,
+		OllamaURLDefault:  config.DefaultOllamaURL,
 	}
 }
 
@@ -51,6 +70,10 @@ type updateSettingsRequest struct {
 	WhisperCliPath  *string `json:"whisperCliPath"`
 	ModelsDir       *string `json:"modelsDir"`
 	DefaultVideoDir *string `json:"defaultVideoDir"`
+	OllamaURL       *string `json:"ollamaUrl"`
+	OllamaModel     *string `json:"ollamaModel"`
+	OllamaKeyEnv    *string `json:"ollamaKeyEnv"`
+	ProofreadRules  *string `json:"proofreadRules"`
 }
 
 // pathError marks a validation failure (the client's fault, 400) as opposed
@@ -78,6 +101,53 @@ func applyPath(dst *string, req *string, validate func(string) (string, error), 
 	return nil
 }
 
+// validateOllamaURL accepts only an http/https URL with a non-empty host, no
+// credentials, query or fragment, and returns it trimmed of surrounding spaces.
+func validateOllamaURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("not a valid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("scheme must be http or https")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("URL must not contain credentials")
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("URL has no host")
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("URL must not contain a query or fragment")
+	}
+	return raw, nil
+}
+
+// trimString is the validate func for free-text settings (no checks).
+func trimString(s string) (string, error) { return strings.TrimSpace(s), nil }
+
+// maxProofreadRulesBytes caps the extra proofreading rules: they are sent with
+// every LLM request, so an unbounded text would bloat each prompt.
+const maxProofreadRulesBytes = 2000
+
+// validateProofreadRules normalizes line endings to "\n", trims surrounding
+// whitespace and rejects text over maxProofreadRulesBytes or containing control
+// characters other than "\n". The messages are fixed text: they never echo the
+// rules.
+func validateProofreadRules(raw string) (string, error) {
+	rules := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if len(rules) > maxProofreadRulesBytes {
+		return "", fmt.Errorf("too long (at most %d bytes)", maxProofreadRulesBytes)
+	}
+	for _, r := range rules {
+		if r != '\n' && unicode.IsControl(r) {
+			return "", fmt.Errorf("must not contain control characters")
+		}
+	}
+	return rules, nil
+}
+
 // handleUpdateSettings validates and persists any fields present in the
 // request body, leaving fields not present untouched.
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +163,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			applyPath(&cur.WhisperCliPath, req.WhisperCliPath, fsbrowse.ValidateExeFile, "whisper-cli path"),
 			applyPath(&cur.ModelsDir, req.ModelsDir, fsbrowse.ValidateAbsDir, "models directory"),
 			applyPath(&cur.DefaultVideoDir, req.DefaultVideoDir, fsbrowse.ValidateAbsDir, "default media directory"),
+			applyPath(&cur.OllamaURL, req.OllamaURL, validateOllamaURL, "Ollama URL"),
+			applyPath(&cur.OllamaModel, req.OllamaModel, trimString, "Ollama model"),
+			applyPath(&cur.OllamaKeyEnv, req.OllamaKeyEnv, trimString, "Ollama key variable"),
+			applyPath(&cur.ProofreadRules, req.ProofreadRules, validateProofreadRules, "proofreading rules"),
 		)
 	})
 	if err != nil {

@@ -385,3 +385,38 @@ func TestCopyFile_SameFileKeepsContent(t *testing.T) {
 		t.Fatalf("source truncated: %q", b)
 	}
 }
+
+func TestIsSRTFile(t *testing.T) {
+	for p, want := range map[string]bool{"a.srt": true, "A.SRT": true, "a.fixed.srt": true, "a.txt": false, "srt": false} {
+		if got := IsSRTFile(p); got != want {
+			t.Errorf("IsSRTFile(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestValidateSRTFile(t *testing.T) {
+	dir := t.TempDir()
+	srt := filepath.Join(dir, "clip.srt")
+	mustWrite(t, srt, "1\n")
+	txt := filepath.Join(dir, "notes.txt")
+	mustWrite(t, txt, "x")
+
+	got, err := ValidateSRTFile(srt)
+	if err != nil || got != filepath.Clean(srt) {
+		t.Fatalf("ValidateSRTFile(%q) = %q, %v", srt, got, err)
+	}
+	for name, p := range map[string]string{
+		"relative":  `rel\clip.srt`,
+		"missing":   filepath.Join(dir, "nope.srt"),
+		"directory": dir,
+		"non-srt":   txt,
+		"UNC":       `\\server\share\clip.srt`,
+		"ADS":       srt + ":hidden",
+		"device":    `C:\videos\CON.srt`,
+		"device2":   `C:\NUL.srt`,
+	} {
+		if _, err := ValidateSRTFile(p); err == nil {
+			t.Errorf("%s: expected error for %q", name, p)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 import { api, isTerminalStatus, jobStatusLabels, type Job } from '../api'
-import { basenameOf, delegateActivate, errMsg, escapeHtml, requireEl, rowButton } from '../dom'
+import { delegateActivate, errMsg, escapeHtml, requireEl, rowButton } from '../dom'
 import { activeTabId, openTabs } from '../state'
+import { proofreadLabel } from './proofread'
 
 // Minimum gap between history refreshes triggered by progress events.
 const PROGRESS_REFRESH_MS = 2000
@@ -10,7 +11,7 @@ const PROGRESS_REFRESH_MS = 2000
 // rebuilding the list.
 export function historySignature(jobs: readonly Job[], activeId: string | null): string {
   return `${activeId ?? ''}|${jobs
-    .map((j) => `${j.id}:${j.status}:${isTerminalStatus(j.status) ? '' : Math.round(j.percent)}:${j.request.mediaPath}`)
+    .map((j) => `${j.id}:${j.status}:${isTerminalStatus(j.status) ? '' : Math.round(j.percent)}:${proofreadLabel(j)}`)
     .join('|')}`
 }
 
@@ -57,7 +58,7 @@ export function mountJobHistory(root: HTMLElement): JobHistoryHandle {
 
     const activeId = activeTabId.get()
     for (const j of jobs) {
-      const name = basenameOf(j.request.mediaPath)
+      const name = proofreadLabel(j)
       const statusText = jobStatusLabels[j.status] ?? j.status
       const percentSuffix = isTerminalStatus(j.status) ? '' : ` (${Math.round(j.percent)}%)`
 
@@ -116,7 +117,7 @@ export function mountJobHistory(root: HTMLElement): JobHistoryHandle {
     const job = li.dataset.id ? jobsById.get(li.dataset.id) : undefined
     if (!job) return
     if (!openTabs.get().some((t) => t.id === job.id)) {
-      openTabs.set([...openTabs.get(), { id: job.id, mediaName: basenameOf(job.request.mediaPath) }])
+      openTabs.set([...openTabs.get(), { id: job.id, mediaName: proofreadLabel(job) }])
     }
     activeTabId.set(job.id)
   })
