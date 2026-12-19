@@ -22,6 +22,7 @@ import {
   type SortKey,
 } from './entrySort'
 import { createEntryLabel, keepFocusInList, renderListEmpty, renderListError, Sequencer } from './listing'
+import { loadBrowserState, storeBrowserState } from '../uiMemory'
 
 // The browser lists either media (to transcribe) or .srt subtitles (to
 // proofread); each mode has its own selection store so switching never mixes them.
@@ -101,9 +102,28 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
   const breadcrumb = requireEl<HTMLDivElement>(root, '.breadcrumb')
   const entryList = requireEl<HTMLUListElement>(root, '.entry-list')
 
-  let mode: BrowserMode = 'media'
+  // What the page left behind: mode, folder and checked files come back after a
+  // reload. The selections go into their stores before anything subscribes.
+  const saved = loadBrowserState(localStorage)
+  if (saved) {
+    selectedMedia.set(saved.media)
+    selectedSubtitles.set(saved.subtitles)
+  }
+
+  let mode: BrowserMode = saved?.mode ?? 'media'
   let currentEntries: Entry[] = []
   let currentPath = ''
+  let restoredPathTried = false
+
+  function saveState(): void {
+    storeBrowserState(localStorage, {
+      mode,
+      // Until the first listing arrives keep the remembered folder.
+      path: currentPath || saved?.path || '',
+      media: selectedMedia.get(),
+      subtitles: selectedSubtitles.get(),
+    })
+  }
   // The rows currently shown, by path: the delegated handlers look entries up
   // here instead of every row closing over its own.
   let entriesByPath = new Map<string, Entry>()
@@ -169,6 +189,13 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
       return
     }
 
+    // Where the user left off, if it can still be listed (and only on the first
+    // load, not when switching mode with no folder shown yet).
+    if (saved?.path && !restoredPathTried) {
+      restoredPathTried = true
+      if ((await navigate(saved.path)) === null && currentPath) return
+    }
+
     const settings = await api.settings().catch(() => null)
     const defaultDir = settings?.defaultVideoDir
     if (defaultDir && (await navigate(defaultDir)) === null) return
@@ -187,6 +214,7 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
       const listing = await api.browse(path, BROWSE_KIND[requestedMode])
       if (!navSeq.isCurrent(ticket) || requestedMode !== mode) return null
       currentPath = listing.path
+      saveState()
       driveInput.value = listing.path
       refreshBtn.disabled = false
       renderBreadcrumb(listing.path, listing.parent)
@@ -359,8 +387,14 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
     updateSelectAllUI()
   }
   // Like the other panels' store subscriptions these live as long as the page.
-  selectedMedia.subscribe(() => mode === 'media' && renderSelection())
-  selectedSubtitles.subscribe(() => mode === 'srt' && renderSelection())
+  selectedMedia.subscribe(() => {
+    saveState()
+    if (mode === 'media') renderSelection()
+  })
+  selectedSubtitles.subscribe(() => {
+    saveState()
+    if (mode === 'srt') renderSelection()
+  })
 
   // ---- Media / Subtitles mode ---------------------------------------------
 
@@ -377,6 +411,7 @@ export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => voi
   function setMode(next: BrowserMode): void {
     if (next === mode) return
     mode = next
+    saveState()
     proofreadNote.textContent = ''
     updateModeUI()
     // The rows on screen belong to the old mode: drop them and list the same
