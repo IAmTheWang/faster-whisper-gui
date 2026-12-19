@@ -5,6 +5,7 @@ export type JobStatus =
   | 'queued'
   | 'extracting_audio'
   | 'transcribing'
+  | 'proofreading'
   | 'paused'
   | 'done'
   | 'failed'
@@ -14,6 +15,7 @@ export const jobStatusLabels: Record<JobStatus, string> = {
   queued: 'Queued',
   extracting_audio: 'Extracting audio',
   transcribing: 'Transcribing',
+  proofreading: 'Proofreading',
   paused: 'Paused',
   done: 'Done',
   failed: 'Failed',

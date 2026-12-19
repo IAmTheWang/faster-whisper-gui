@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -214,6 +215,14 @@ func (e *WhisperCppEngine) Transcribe(ctx context.Context, opts Options, onProgr
 
 	if err := mp.Wait(); err != nil {
 		return fmt.Errorf("whisper-cli failed: %w: %s", err, strings.Join(stderrTail, "\n"))
+	}
+	// whisper-cli exits 0 even when it cannot open its output file (it only logs
+	// "failed to open '...' for writing"), e.g. for a path with a character
+	// outside the system ANSI code page. A clean exit status therefore proves
+	// nothing: check that the subtitle is really there.
+	srtPath := opts.OutputPrefix + ".srt"
+	if _, err := os.Stat(srtPath); err != nil {
+		return fmt.Errorf("whisper-cli exited successfully but wrote no subtitle file (%s): %s", srtPath, strings.Join(stderrTail, "\n"))
 	}
 	return nil
 }

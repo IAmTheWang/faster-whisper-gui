@@ -56,6 +56,11 @@ func IsExeFile(path string) bool {
 	return strings.ToLower(filepath.Ext(path)) == ".exe"
 }
 
+// IsSRTFile reports whether path has a .srt extension (any case).
+func IsSRTFile(path string) bool {
+	return strings.ToLower(filepath.Ext(path)) == ".srt"
+}
+
 // ListDrives enumerates the available drive letters.
 func ListDrives() ([]Drive, error) {
 	mask, err := windows.GetLogicalDrives()
@@ -227,6 +232,13 @@ func ValidateAbsDir(p string) (string, error) {
 // existing regular file with a recognized video or audio extension.
 func ValidateMediaFile(p string) (string, error) {
 	return validateFile(p, IsMediaFile, "does not have a recognized video or audio extension")
+}
+
+// ValidateSRTFile normalizes p and ensures it's an absolute path to an
+// existing regular file with a .srt extension, with the same path hardening
+// as ValidateMediaFile.
+func ValidateSRTFile(p string) (string, error) {
+	return validateFile(p, IsSRTFile, "is not a .srt file")
 }
 
 // ValidateExeFile normalizes p and ensures it's an absolute path to an

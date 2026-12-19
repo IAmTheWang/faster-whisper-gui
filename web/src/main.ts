@@ -51,7 +51,7 @@ async function checkHealth(): Promise<void> {
 }
 
 const jobHistory = mountJobHistory(historyColumn)
-mountDirectoryBrowser(browserColumn)
+mountDirectoryBrowser(browserColumn, () => jobHistory.refresh())
 const jobConfigPanel = mountJobConfigPanel(configColumn, () => jobHistory.refresh())
 const progressPanel = mountProgressPanel(
   progressColumn,

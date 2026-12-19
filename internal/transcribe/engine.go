@@ -17,7 +17,7 @@ type Options struct {
 	AudioPath     string        // 16kHz mono PCM WAV extracted from the source media file
 	ModelPath     string        // absolute path to a ggml-*.bin model file
 	Language      string        // language code, or "auto"
-	OutputPrefix  string        // absolute path without extension; engine writes OutputPrefix+".srt"
+	OutputPrefix  string        // absolute path without extension; engine writes OutputPrefix+".srt". Keep it ASCII: whisper-cli opens it through the system ANSI code page, so other characters can make the write fail (internal/job passes a scratch name in tmp/ for that reason)
 	MaxLen        int           // max characters per subtitle cue; 0 = engine default
 	MaxContext    int           // -mc passed to whisper-cli; 0 disables context carryover between segments (default, avoids hallucination propagating through the rest of a file); whisper-cli's own native default is -1 (unlimited)
 	TotalDuration time.Duration // source audio duration, for progress percentage
@@ -45,7 +45,8 @@ type Progress struct {
 }
 
 // Engine transcribes a WAV file to an SRT file written at
-// Options.OutputPrefix + ".srt". Implementations wrap a specific backend —
+// Options.OutputPrefix + ".srt", and must return an error if that file does not
+// exist when it returns nil. Implementations wrap a specific backend —
 // whisper.cpp today (see WhisperCppEngine) — so a future engine (e.g. a
 // faster-whisper CLI subprocess) can be swapped in without touching callers
 // that only depend on this interface.

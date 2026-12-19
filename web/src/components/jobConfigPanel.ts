@@ -2,6 +2,8 @@ import { api, type OutputMode } from '../api'
 import { errMsg, parseBoundedInt, requireEl } from '../dom'
 import { activeTabId, openTabs, selectedMedia, type TabInfo } from '../state'
 import { summarizeFailures } from './jobFailures'
+import { canOfferProofread } from './proofread'
+import { loadJobForm, storeJobForm } from '../uiMemory'
 
 export interface JobConfigPanelHandle {
   refreshModels: () => Promise<void>
@@ -22,6 +24,11 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
       <div class="field">
         <label for="language-select">Language</label>
         <select id="language-select" class="language-select"></select>
+      </div>
+      <div class="field proofread-field" hidden>
+        <label class="radio-label">
+          <input type="checkbox" class="proofread-checkbox" /> Proofread with LLM after transcription
+        </label>
       </div>
       <div class="field">
         <label>Output Location</label>
@@ -54,6 +61,8 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
   const languageSelect = requireEl<HTMLSelectElement>(root, '.language-select')
   const outputModeRadios = root.querySelectorAll<HTMLInputElement>('input[name="outputMode"]')
   const outputDirInput = requireEl<HTMLInputElement>(root, '.output-dir')
+  const proofreadField = requireEl<HTMLDivElement>(root, '.proofread-field')
+  const proofreadCheckbox = requireEl<HTMLInputElement>(root, '.proofread-checkbox')
   const maxLenInput = requireEl<HTMLInputElement>(root, '.max-len')
   const maxContextInput = requireEl<HTMLInputElement>(root, '.max-context')
   const startBtn = requireEl<HTMLButtonElement>(root, '.start-btn')
@@ -64,11 +73,56 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
     return (checked?.value as OutputMode) ?? 'same_as_source'
   }
 
-  outputModeRadios.forEach((radio) => {
-    radio.addEventListener('change', () => {
-      outputDirInput.disabled = getOutputMode() !== 'custom'
+  function syncOutputDirEnabled(): void {
+    outputDirInput.disabled = getOutputMode() !== 'custom'
+  }
+  outputModeRadios.forEach((radio) => radio.addEventListener('change', syncOutputDirEnabled))
+
+  // ---- Remembered form values ------------------------------------------------
+  // The form comes back as it was left after a reload. Model and language are
+  // applied once their option lists arrive (below); the rest right away.
+  const saved = loadJobForm(localStorage)
+  // What was last stored for the two selects. They are empty until their lists
+  // load, and a save in that window must not erase the remembered choice.
+  let rememberedModel = saved?.modelId ?? ''
+  let rememberedLanguage = saved?.language ?? ''
+  if (saved) {
+    outputModeRadios.forEach((radio) => {
+      radio.checked = radio.value === saved.outputMode
     })
-  })
+    outputDirInput.value = saved.outputDir
+    maxLenInput.value = saved.maxLen
+    maxContextInput.value = saved.maxContext
+    proofreadCheckbox.checked = saved.proofread
+    syncOutputDirEnabled()
+  }
+
+  function saveForm(): void {
+    if (modelSelect.value) rememberedModel = modelSelect.value
+    if (languageSelect.value) rememberedLanguage = languageSelect.value
+    storeJobForm(localStorage, {
+      modelId: rememberedModel,
+      language: rememberedLanguage,
+      proofread: proofreadCheckbox.checked,
+      outputMode: getOutputMode(),
+      outputDir: outputDirInput.value,
+      maxLen: maxLenInput.value,
+      maxContext: maxContextInput.value,
+    })
+  }
+  // 'change' covers selects, radios and the checkbox; 'input' every keystroke
+  // in the text and number fields, so a half-typed value is kept as well.
+  root.addEventListener('change', saveForm)
+  root.addEventListener('input', saveForm)
+
+  // The switch exists only for Japanese; leaving ja hides AND unchecks it so a
+  // hidden, forgotten tick can never reach the server.
+  function syncProofreadSwitch(): void {
+    const offered = canOfferProofread(languageSelect.value)
+    proofreadField.hidden = !offered
+    if (!offered) proofreadCheckbox.checked = false
+  }
+  languageSelect.addEventListener('change', syncProofreadSwitch)
 
   selectedMedia.subscribe((files) => {
     if (files.length === 0) {
@@ -98,7 +152,8 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
   async function loadModels(): Promise<void> {
     try {
       const models = await api.models()
-      const previous = modelSelect.value
+      // The current choice, or on the first load the remembered one.
+      const previous = modelSelect.value || rememberedModel
       setOptions(
         modelSelect,
         models.map((m) => ({ value: m.id, label: m.label })),
@@ -125,6 +180,11 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
         languageSelect,
         languages.map((l) => ({ value: l.code, label: l.label })),
       )
+      if (rememberedLanguage && languages.some((l) => l.code === rememberedLanguage)) {
+        languageSelect.value = rememberedLanguage
+      }
+      // Unchecks the remembered Proofread tick again if the language isn't ja.
+      syncProofreadSwitch()
     } catch (err) {
       formError.textContent = `Could not load languages: ${errMsg(err)}`
     }
@@ -158,6 +218,7 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
     }
     const maxContext = maxContextParsed ?? 0
     const modelId = modelSelect.value
+    const proofread = canOfferProofread(language) && proofreadCheckbox.checked
 
     startBtn.disabled = true
     try {
@@ -176,6 +237,7 @@ export function mountJobConfigPanel(root: HTMLElement, onJobCreated: () => void)
             outputDir,
             maxLen,
             maxContext,
+            ...(proofread ? { proofread: true } : {}),
           })
           newTabs.push({ id: res.jobId, mediaName: file.name })
           createdPaths.add(file.path)

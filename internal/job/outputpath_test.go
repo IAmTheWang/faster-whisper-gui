@@ -80,3 +80,22 @@ func TestOutputPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestOutputPathProofread(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`E:\subs\X.srt`, `E:\subs\X.fixed.srt`},
+		{`E:\subs\X.SRT`, `E:\subs\X.fixed.srt`},
+		{`E:/subs/第1話・前編.srt`, `E:\subs\第1話・前編.fixed.srt`},
+		{`E:\subs\my.video.srt`, `E:\subs\my.video.fixed.srt`},
+	}
+	for _, c := range cases {
+		got := OutputPath(Request{Kind: KindProofread, InputPath: c.in, OutputMode: OutputCustom, OutputDir: `D:\elsewhere`})
+		if got != c.want {
+			t.Errorf("OutputPath(proofread %q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	tr := Request{MediaPath: `E:\v\a.mp4`, OutputMode: OutputSameAsSource}
+	if got, want := OutputPath(tr), `E:\v\a.srt`; got != want {
+		t.Errorf("OutputPath(transcribe) = %q, want %q", got, want)
+	}
+}
