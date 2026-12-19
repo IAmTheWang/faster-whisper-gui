@@ -160,7 +160,7 @@ func TestSettingsRoundTripOllamaFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Paths{OllamaURL: "http://box:11434", OllamaModel: "qwen2.5:7b", OllamaKeyEnv: "MY_KEY"}
+	want := Paths{OllamaURL: "http://box:11434", OllamaModel: "qwen2.5:7b", OllamaKeyEnv: "MY_KEY", ProofreadRules: "rule one\nrule two"}
 	if err := s.Set(want); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestSettingsRoundTripOllamaFields(t *testing.T) {
 		t.Fatalf("reloaded = %+v, want %+v", got, want)
 	}
 	data, _ := os.ReadFile(path)
-	for _, k := range []string{`"ollamaUrl"`, `"ollamaModel"`, `"ollamaKeyEnv"`} {
+	for _, k := range []string{`"ollamaUrl"`, `"ollamaModel"`, `"ollamaKeyEnv"`, `"proofreadRules"`} {
 		if !strings.Contains(string(data), k) {
 			t.Errorf("settings.json missing %s: %s", k, data)
 		}

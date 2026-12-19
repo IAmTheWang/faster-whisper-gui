@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"faster-whisper-gui/internal/config"
 	"faster-whisper-gui/internal/fsbrowse"
@@ -26,6 +27,8 @@ type settingsResponse struct {
 	OllamaModel  string `json:"ollamaModel"`
 	OllamaKeyEnv string `json:"ollamaKeyEnv"`
 
+	ProofreadRules string `json:"proofreadRules"`
+
 	FfmpegDefault     string `json:"ffmpegDefault"`
 	WhisperCliDefault string `json:"whisperCliDefault"`
 	ModelsDirDefault  string `json:"modelsDirDefault"`
@@ -43,6 +46,8 @@ func (s *Server) settingsResponse() settingsResponse {
 		OllamaURL:    p.OllamaURL,
 		OllamaModel:  p.OllamaModel,
 		OllamaKeyEnv: p.OllamaKeyEnv,
+
+		ProofreadRules: p.ProofreadRules,
 
 		FfmpegDefault:     s.Config.FfmpegPath,
 		WhisperCliDefault: s.Config.WhisperCliPath,
@@ -68,6 +73,7 @@ type updateSettingsRequest struct {
 	OllamaURL       *string `json:"ollamaUrl"`
 	OllamaModel     *string `json:"ollamaModel"`
 	OllamaKeyEnv    *string `json:"ollamaKeyEnv"`
+	ProofreadRules  *string `json:"proofreadRules"`
 }
 
 // pathError marks a validation failure (the client's fault, 400) as opposed
@@ -121,6 +127,27 @@ func validateOllamaURL(raw string) (string, error) {
 // trimString is the validate func for free-text settings (no checks).
 func trimString(s string) (string, error) { return strings.TrimSpace(s), nil }
 
+// maxProofreadRulesBytes caps the extra proofreading rules: they are sent with
+// every LLM request, so an unbounded text would bloat each prompt.
+const maxProofreadRulesBytes = 2000
+
+// validateProofreadRules normalizes line endings to "\n", trims surrounding
+// whitespace and rejects text over maxProofreadRulesBytes or containing control
+// characters other than "\n". The messages are fixed text: they never echo the
+// rules.
+func validateProofreadRules(raw string) (string, error) {
+	rules := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if len(rules) > maxProofreadRulesBytes {
+		return "", fmt.Errorf("too long (at most %d bytes)", maxProofreadRulesBytes)
+	}
+	for _, r := range rules {
+		if r != '\n' && unicode.IsControl(r) {
+			return "", fmt.Errorf("must not contain control characters")
+		}
+	}
+	return rules, nil
+}
+
 // handleUpdateSettings validates and persists any fields present in the
 // request body, leaving fields not present untouched.
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +166,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			applyPath(&cur.OllamaURL, req.OllamaURL, validateOllamaURL, "Ollama URL"),
 			applyPath(&cur.OllamaModel, req.OllamaModel, trimString, "Ollama model"),
 			applyPath(&cur.OllamaKeyEnv, req.OllamaKeyEnv, trimString, "Ollama key variable"),
+			applyPath(&cur.ProofreadRules, req.ProofreadRules, validateProofreadRules, "proofreading rules"),
 		)
 	})
 	if err != nil {

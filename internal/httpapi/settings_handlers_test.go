@@ -183,3 +183,78 @@ func TestPutSettingsRejectsOllamaURLCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestPutSettingsProofreadRules(t *testing.T) {
+	s := newTestServer(t)
+	rules := "Always write person names in hiragana\n人名はひらがなで書く"
+	body, _ := json.Marshal(map[string]string{"proofreadRules": "  " + rules + "\r\n\r\n"})
+	if rr := putSettings(t, s, string(body)); rr.Code != http.StatusOK {
+		t.Fatalf("set: %d %s", rr.Code, rr.Body)
+	}
+	// stored trimmed; internal newlines (and CRLF normalized) kept
+	if got := getSettings(t, s).ProofreadRules; got != rules {
+		t.Fatalf("stored %q, want %q", got, rules)
+	}
+	// absent leaves it untouched
+	putSettings(t, s, `{"ollamaModel":"m"}`)
+	if got := getSettings(t, s).ProofreadRules; got != rules {
+		t.Fatalf("after absent: %q", got)
+	}
+	// "" clears, and so does whitespace-only
+	if rr := putSettings(t, s, `{"proofreadRules":""}`); rr.Code != http.StatusOK {
+		t.Fatalf("clear: %d", rr.Code)
+	}
+	if got := getSettings(t, s).ProofreadRules; got != "" {
+		t.Fatalf("after clear: %q", got)
+	}
+	putSettings(t, s, string(body))
+	if rr := putSettings(t, s, `{"proofreadRules":" \n \n"}`); rr.Code != http.StatusOK {
+		t.Fatalf("clear with blanks: %d", rr.Code)
+	}
+	if got := getSettings(t, s).ProofreadRules; got != "" {
+		t.Fatalf("after blank clear: %q", got)
+	}
+}
+
+func TestPutSettingsProofreadRulesSizeCap(t *testing.T) {
+	s := newTestServer(t)
+	atCap := strings.Repeat("a", maxProofreadRulesBytes)
+	body, _ := json.Marshal(map[string]string{"proofreadRules": atCap})
+	if rr := putSettings(t, s, string(body)); rr.Code != http.StatusOK {
+		t.Fatalf("at cap: %d %s", rr.Code, rr.Body)
+	}
+	// The cap is in bytes: 667 three-byte runes exceed 2000.
+	for _, over := range []string{atCap + "a", strings.Repeat("あ", maxProofreadRulesBytes/3+1)} {
+		body, _ := json.Marshal(map[string]string{"proofreadRules": over})
+		rr := putSettings(t, s, string(body))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("over cap: %d, want 400", rr.Code)
+		}
+		if !strings.Contains(rr.Body.String(), "too long") || strings.Contains(rr.Body.String(), "aaaa") || strings.Contains(rr.Body.String(), "あ") {
+			t.Errorf("body should be fixed text without echoing rules: %s", rr.Body)
+		}
+	}
+	if got := getSettings(t, s).ProofreadRules; got != atCap {
+		t.Errorf("rejected update changed the stored rules")
+	}
+}
+
+func TestPutSettingsProofreadRulesRejectsControlChars(t *testing.T) {
+	s := newTestServer(t)
+	if rr := putSettings(t, s, `{"proofreadRules":"keep me"}`); rr.Code != http.StatusOK {
+		t.Fatal(rr.Code)
+	}
+	for _, bad := range []string{"a\u0000b", "a\tb", "a\rb", "a\u001bb", "a\u007fb", "a\u0085b"} {
+		body, _ := json.Marshal(map[string]string{"proofreadRules": bad})
+		rr := putSettings(t, s, string(body))
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%q: code %d, want 400", bad, rr.Code)
+		}
+		if !strings.Contains(rr.Body.String(), "control characters") {
+			t.Errorf("%q: unexpected body %s", bad, rr.Body)
+		}
+	}
+	if got := getSettings(t, s).ProofreadRules; got != "keep me" {
+		t.Errorf("rejected update changed the stored rules: %q", got)
+	}
+}

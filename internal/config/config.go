@@ -162,6 +162,12 @@ func (c *Config) EffectiveOllamaModel() string {
 	return c.Settings.Get().OllamaModel
 }
 
+// EffectiveProofreadRules returns the user's extra proofreading rules (one per
+// line), or "" when none are set.
+func (c *Config) EffectiveProofreadRules() string {
+	return c.Settings.Get().ProofreadRules
+}
+
 // EffectiveOllamaAPIKey returns the value of the environment variable named by
 // the OllamaKeyEnv setting, or "" when unset. The key itself is never stored.
 func (c *Config) EffectiveOllamaAPIKey() string {

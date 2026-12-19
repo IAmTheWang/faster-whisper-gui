@@ -30,6 +30,9 @@ type Paths struct {
 	OllamaURL    string `json:"ollamaUrl,omitempty"`
 	OllamaModel  string `json:"ollamaModel,omitempty"`
 	OllamaKeyEnv string `json:"ollamaKeyEnv,omitempty"`
+	// ProofreadRules is free-form extra proofreading rules, one per line,
+	// appended to the LLM's system prompt (empty = none).
+	ProofreadRules string `json:"proofreadRules,omitempty"`
 }
 
 // Store is a concurrency-safe holder for Paths, backed by a JSON file on

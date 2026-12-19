@@ -199,6 +199,18 @@ func TestEffectiveOllamaURLDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("FWG_TEST_OLLAMA_KEY", "secret")
+	if got := cfg.EffectiveProofreadRules(); got != "" {
+		t.Errorf("EffectiveProofreadRules() = %q, want empty", got)
+	}
+	if err := cfg.Settings.Set(settings.Paths{ProofreadRules: "a\nb"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveProofreadRules(); got != "a\nb" {
+		t.Errorf("EffectiveProofreadRules() = %q, want the stored rules", got)
+	}
+	if err := cfg.Settings.Set(settings.Paths{OllamaURL: "http://h:1", OllamaModel: "m", OllamaKeyEnv: "FWG_TEST_OLLAMA_KEY"}); err != nil {
+		t.Fatal(err)
+	}
 	if cfg.EffectiveOllamaURL() != "http://h:1" || cfg.EffectiveOllamaModel() != "m" || cfg.EffectiveOllamaAPIKey() != "secret" {
 		t.Errorf("overrides not honored: %q %q %q", cfg.EffectiveOllamaURL(), cfg.EffectiveOllamaModel(), cfg.EffectiveOllamaAPIKey())
 	}
