@@ -27,6 +27,7 @@ const ICONS: Record<Entry['type'], string> = {
   dir: '📁',
   video: '🎬',
   audio: '🎵',
+  subtitle: '💬',
   file: '📄',
 }
 

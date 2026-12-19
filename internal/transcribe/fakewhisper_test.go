@@ -24,6 +24,10 @@ import (
 //	       stderr, writes <-of prefix>.srt, exits 0
 //	"fail" prints an error to stderr and exits 1
 //	"hang" prints the first segment, then blocks (for cancellation tests)
+//	"nosrt" what the real whisper-cli does when it cannot open the -of path
+//	       (e.g. a file name with a character outside the system ANSI code
+//	       page): logs "failed to open ... for writing", writes nothing and
+//	       still exits 0
 const fakeWhisperEnv = "FWG_FAKE_WHISPER"
 
 func TestMain(m *testing.M) {
@@ -71,6 +75,13 @@ func runFakeWhisper(mode string, args []string) int {
 	case "hang":
 		fmt.Println(fakeSegments[0])
 		time.Sleep(time.Minute)
+		return 0
+	case "nosrt":
+		for _, line := range fakeSegments {
+			fmt.Println(line)
+		}
+		fmt.Fprintf(os.Stderr, "open: failed to open '%s.srt' for writing\n", prefix)
+		fmt.Fprintln(os.Stderr, "whisper_print_timings:    total time =   123.45 ms")
 		return 0
 	}
 
@@ -224,6 +235,25 @@ func TestWhisperCppEngine_Transcribe_FailureCarriesStderrTail(t *testing.T) {
 	}
 	if _, statErr := os.Stat(opts.OutputPrefix + ".srt"); statErr == nil {
 		t.Error("a failed run must not leave a .srt behind")
+	}
+}
+
+// whisper-cli exits 0 even when it could not write its output file, so a clean
+// exit status alone must not be reported as success: the caller would announce a
+// subtitle that does not exist.
+func TestWhisperCppEngine_Transcribe_ErrorsWhenNoSubtitleWasWritten(t *testing.T) {
+	eng := fakeEngine(t, "nosrt")
+	opts := fakeOptions(t, 10*time.Second)
+
+	err := eng.Transcribe(context.Background(), opts, nil)
+	if err == nil {
+		t.Fatal("Transcribe succeeded although whisper-cli wrote no .srt")
+	}
+	msg := err.Error()
+	for _, want := range []string{"wrote no subtitle file", opts.OutputPrefix + ".srt", "failed to open"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not contain %q", msg, want)
+		}
 	}
 }
 

@@ -62,4 +62,22 @@ describe('api requests', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ error: 'job has already finished' }, 409)))
     await expect(api.cancelJob('j1')).rejects.toThrow('already finished')
   })
+
+  it('api.proofread posts JSON to /api/proofread', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ jobId: 'p1', status: 'queued' }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.proofread('E:\\s\\a.srt')).resolves.toEqual({ jobId: 'p1', status: 'queued' })
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/proofread')
+    expect(init.method).toBe('POST')
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
+    expect(JSON.parse(init.body as string)).toEqual({ srtPath: 'E:\\s\\a.srt' })
+  })
+
+  it('api.ollamaModels reads /api/ollama/models', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ reachable: true, models: ['qwen3:14b'] }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.ollamaModels()).resolves.toEqual({ reachable: true, models: ['qwen3:14b'] })
+    expect((fetchMock.mock.calls[0] as [string])[0]).toBe('/api/ollama/models')
+  })
 })
