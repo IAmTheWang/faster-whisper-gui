@@ -2,6 +2,7 @@ import { api, type UpdateSettingsRequest } from '../api'
 import { dirnameOf, errMsg, requireEl } from '../dom'
 import { Sequencer } from './listing'
 import { mountDirPicker, type PickerKind } from './dirPicker'
+import { normalizeRules, rulesCounterText, rulesProblem } from './proofreadRules'
 
 // The four path fields that have a Browse button.
 type SettingsField = 'ffmpegPath' | 'whisperCliPath' | 'modelsDir' | 'defaultVideoDir'
@@ -73,6 +74,12 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
         <label for="setting-ollamaKeyEnv">API key environment variable (optional)</label>
         <input type="text" id="setting-ollamaKeyEnv" class="settings-input" placeholder="Name of the variable, not the key itself" autocomplete="off" spellcheck="false" />
       </div>
+      <div class="field">
+        <label for="setting-proofreadRules">Extra proofreading rules (optional)</label>
+        <textarea id="setting-proofreadRules" class="settings-input settings-textarea" rows="4" placeholder="One rule per line, e.g. Always write person names in hiragana" autocomplete="off" spellcheck="false"></textarea>
+        <div class="settings-hint rules-counter" aria-live="polite"></div>
+        <div class="settings-hint">Added to the instructions of every proofread (after transcription or on an existing .srt).</div>
+      </div>
       <div class="settings-actions">
         <button type="button" class="btn-primary save-btn">Save Settings</button>
         <button type="button" class="btn-secondary reset-btn">Reset to Default</button>
@@ -90,6 +97,8 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
 
   const ollamaUrlInput = requireEl<HTMLInputElement>(root, '#setting-ollamaUrl')
   const ollamaKeyEnvInput = requireEl<HTMLInputElement>(root, '#setting-ollamaKeyEnv')
+  const proofreadRulesInput = requireEl<HTMLTextAreaElement>(root, '#setting-proofreadRules')
+  const rulesCounter = requireEl<HTMLDivElement>(root, '.rules-counter')
   // The text input always holds the model value that gets saved; the select is
   // a convenience shown instead of it while Ollama reports installed models.
   const ollamaModelText = requireEl<HTMLInputElement>(root, '.ollama-model-text')
@@ -102,6 +111,11 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
   const formError = requireEl<HTMLDivElement>(root, '.form-error')
 
   const picker = mountDirPicker(requireEl<HTMLDivElement>(root, '.picker-mount'))
+
+  function updateRulesCounter(): void {
+    rulesCounter.textContent = rulesCounterText(proofreadRulesInput.value)
+  }
+  proofreadRulesInput.addEventListener('input', updateRulesCounter)
 
   async function loadSettings(): Promise<void> {
     const s = await api.settings()
@@ -116,6 +130,8 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
     ollamaUrlInput.placeholder = s.ollamaUrlDefault ? `Default: ${s.ollamaUrlDefault}` : 'Use default URL'
     ollamaModelText.value = s.ollamaModel
     ollamaKeyEnvInput.value = s.ollamaKeyEnv
+    proofreadRulesInput.value = s.proofreadRules
+    updateRulesCounter()
   }
 
   // Latest wins: a slow answer for an earlier refresh must not overwrite a newer one.
@@ -208,8 +224,13 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
     }
   }
 
-  saveBtn.addEventListener('click', () =>
-    submit(
+  saveBtn.addEventListener('click', () => {
+    const problem = rulesProblem(proofreadRulesInput.value)
+    if (problem) {
+      formError.textContent = problem
+      return
+    }
+    return submit(
       {
         ffmpegPath: inputs.ffmpegPath.value.trim(),
         whisperCliPath: inputs.whisperCliPath.value.trim(),
@@ -218,15 +239,16 @@ export function mountSettingsPanel(root: HTMLElement, onSaved: () => void): void
         ollamaUrl: ollamaUrlInput.value.trim(),
         ollamaModel: ollamaModelText.value.trim(),
         ollamaKeyEnv: ollamaKeyEnvInput.value.trim(),
+        proofreadRules: normalizeRules(proofreadRulesInput.value),
       },
       saveBtn,
       'Saving...',
-    ),
-  )
+    )
+  })
 
   resetBtn.addEventListener('click', () =>
     submit(
-      { ffmpegPath: '', whisperCliPath: '', modelsDir: '', defaultVideoDir: '', ollamaUrl: '', ollamaModel: '', ollamaKeyEnv: '' },
+      { ffmpegPath: '', whisperCliPath: '', modelsDir: '', defaultVideoDir: '', ollamaUrl: '', ollamaModel: '', ollamaKeyEnv: '', proofreadRules: '' },
       resetBtn,
       'Resetting...',
     ),

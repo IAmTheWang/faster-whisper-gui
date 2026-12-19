@@ -42,6 +42,8 @@ export interface SettingsPaths {
   ollamaUrl: string
   ollamaModel: string
   ollamaKeyEnv: string
+  // Extra proofreading rules, one per line ("" = none).
+  proofreadRules: string
   ollamaUrlDefault: string
 }
 
@@ -54,6 +56,8 @@ export interface UpdateSettingsRequest {
   ollamaModel?: string
   // The NAME of an environment variable holding the API key, never the key.
   ollamaKeyEnv?: string
+  // Extra proofreading rules, one per line; "" clears them.
+  proofreadRules?: string
 }
 
 export interface Model {
