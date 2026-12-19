@@ -1,4 +1,4 @@
-import { api, type Entry } from '../api'
+import { api, type BrowseKind, type Entry } from '../api'
 import {
   delegateActivate,
   dirnameOf,
@@ -7,7 +7,9 @@ import {
   requireEl,
   stripSurroundingQuotes,
 } from '../dom'
-import { selectedMedia } from '../state'
+import { activeTabId, openTabs, selectedMedia, selectedSubtitles, type TabInfo } from '../state'
+import { summarizeFailures } from './jobFailures'
+import { partitionSubtitles } from './proofread'
 import {
   compareEntries,
   defaultDirFor,
@@ -20,30 +22,56 @@ import {
   type SortKey,
 } from './entrySort'
 import { createEntryLabel, keepFocusInList, renderListEmpty, renderListError, Sequencer } from './listing'
+import { loadBrowserState, storeBrowserState } from '../uiMemory'
 
-function toggleSelection(entry: Entry): void {
-  const current = selectedMedia.get()
+// The browser lists either media (to transcribe) or .srt subtitles (to
+// proofread); each mode has its own selection store so switching never mixes them.
+type BrowserMode = 'media' | 'srt'
+
+const MODE_LABELS: Record<BrowserMode, string> = { media: 'Media', srt: 'Subtitles' }
+const BROWSE_KIND: Record<BrowserMode, BrowseKind> = { media: 'media', srt: 'srt' }
+
+function isSelectable(mode: BrowserMode, entry: Entry): boolean {
+  return mode === 'media' ? entry.type === 'video' || entry.type === 'audio' : entry.type === 'subtitle'
+}
+
+function selectionStore(mode: BrowserMode): typeof selectedMedia {
+  return mode === 'media' ? selectedMedia : selectedSubtitles
+}
+
+function toggleSelection(store: typeof selectedMedia, entry: Entry): void {
+  const current = store.get()
   const idx = current.findIndex((e) => e.path === entry.path)
   if (idx === -1) {
-    selectedMedia.set([...current, entry])
+    store.set([...current, entry])
   } else {
-    selectedMedia.set([...current.slice(0, idx), ...current.slice(idx + 1)])
+    store.set([...current.slice(0, idx), ...current.slice(idx + 1)])
   }
 }
 
-export function mountDirectoryBrowser(root: HTMLElement): void {
+export function mountDirectoryBrowser(root: HTMLElement, onJobCreated: () => void = () => {}): void {
   root.innerHTML = `
     <div class="panel">
-      <h2>Select Media</h2>
+      <h2 class="browser-title">Select Media</h2>
+      <div class="mode-switch" role="group" aria-label="What to browse">
+        ${(['media', 'srt'] as const)
+          .map(
+            (m) =>
+              `<button type="button" class="mode-option" data-mode="${m}" aria-pressed="false">${MODE_LABELS[m]}</button>`,
+          )
+          .join('')}
+      </div>
       <div class="browser-toolbar">
         <input type="text" class="drive-select" aria-label="Drive or folder path"
                placeholder="Drive letter or paste a full path" autocomplete="off" spellcheck="false" />
       </div>
       <div class="selection-bar">
-        <label class="select-all"><input type="checkbox" class="select-all-checkbox" disabled /> Select all in this folder</label>
+        <label class="select-all"><input type="checkbox" class="select-all-checkbox" disabled /><span class="select-all-text"> Select all in this folder</span></label>
         <span class="selection-count"></span>
         <button type="button" class="btn-link clear-selection" hidden>Clear</button>
+        <button type="button" class="btn-primary proofread-btn" hidden disabled>Proofread</button>
       </div>
+      <div class="proofread-note" role="status"></div>
       <div class="listing-header">
         <div class="breadcrumb"></div>
         <div class="header-actions">
@@ -60,17 +88,42 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     </div>
   `
 
+  const title = requireEl<HTMLHeadingElement>(root, '.browser-title')
+  const modeSwitch = requireEl<HTMLDivElement>(root, '.mode-switch')
+  const proofreadBtn = requireEl<HTMLButtonElement>(root, '.proofread-btn')
+  const proofreadNote = requireEl<HTMLDivElement>(root, '.proofread-note')
   const driveInput = requireEl<HTMLInputElement>(root, '.drive-select')
   const sortControls = requireEl<HTMLDivElement>(root, '.sort-controls')
   const refreshBtn = requireEl<HTMLButtonElement>(root, '.refresh-btn')
   const selectionCount = requireEl<HTMLSpanElement>(root, '.selection-count')
   const clearSelectionBtn = requireEl<HTMLButtonElement>(root, '.clear-selection')
   const selectAll = requireEl<HTMLInputElement>(root, '.select-all-checkbox')
+  const selectAllLabel = requireEl<HTMLSpanElement>(root, '.select-all-text')
   const breadcrumb = requireEl<HTMLDivElement>(root, '.breadcrumb')
   const entryList = requireEl<HTMLUListElement>(root, '.entry-list')
 
+  // What the page left behind: mode, folder and checked files come back after a
+  // reload. The selections go into their stores before anything subscribes.
+  const saved = loadBrowserState(localStorage)
+  if (saved) {
+    selectedMedia.set(saved.media)
+    selectedSubtitles.set(saved.subtitles)
+  }
+
+  let mode: BrowserMode = saved?.mode ?? 'media'
   let currentEntries: Entry[] = []
   let currentPath = ''
+  let restoredPathTried = false
+
+  function saveState(): void {
+    storeBrowserState(localStorage, {
+      mode,
+      // Until the first listing arrives keep the remembered folder.
+      path: currentPath || saved?.path || '',
+      media: selectedMedia.get(),
+      subtitles: selectedSubtitles.get(),
+    })
+  }
   // The rows currently shown, by path: the delegated handlers look entries up
   // here instead of every row closing over its own.
   let entriesByPath = new Map<string, Entry>()
@@ -97,18 +150,16 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     })
   }
 
-  clearSelectionBtn.addEventListener('click', () => selectedMedia.set([]))
+  clearSelectionBtn.addEventListener('click', () => selectionStore(mode).set([]))
 
-  // Media files of the folder being shown, in the order they are displayed.
+  // Selectable files of the folder being shown, in the order they are displayed.
   function visibleMedia(): Entry[] {
-    return [...currentEntries]
-      .filter((e) => e.type === 'video' || e.type === 'audio')
-      .sort(compareEntries(sortKey, sortDir))
+    return [...currentEntries].filter((e) => isSelectable(mode, e)).sort(compareEntries(sortKey, sortDir))
   }
 
   function updateSelectAllUI(): void {
     const media = visibleMedia()
-    const selectedPaths = new Set(selectedMedia.get().map((e) => e.path))
+    const selectedPaths = new Set(selectionStore(mode).get().map((e) => e.path))
     const count = media.filter((e) => selectedPaths.has(e.path)).length
     selectAll.disabled = media.length === 0
     selectAll.checked = media.length > 0 && count === media.length
@@ -119,13 +170,14 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
   // including files from other folders); unchecking deselects only this folder's.
   selectAll.addEventListener('change', () => {
     const media = visibleMedia()
-    const current = selectedMedia.get()
+    const store = selectionStore(mode)
+    const current = store.get()
     if (selectAll.checked) {
       const have = new Set(current.map((e) => e.path))
-      selectedMedia.set([...current, ...media.filter((e) => !have.has(e.path))])
+      store.set([...current, ...media.filter((e) => !have.has(e.path))])
     } else {
       const here = new Set(media.map((e) => e.path))
-      selectedMedia.set(current.filter((e) => !here.has(e.path)))
+      store.set(current.filter((e) => !here.has(e.path)))
     }
   })
 
@@ -135,6 +187,13 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     if (!firstDrive) {
       renderListError(entryList, 'No drives found')
       return
+    }
+
+    // Where the user left off, if it can still be listed (and only on the first
+    // load, not when switching mode with no folder shown yet).
+    if (saved?.path && !restoredPathTried) {
+      restoredPathTried = true
+      if ((await navigate(saved.path)) === null && currentPath) return
     }
 
     const settings = await api.settings().catch(() => null)
@@ -151,9 +210,11 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
   async function navigate(path: string): Promise<Error | null> {
     const ticket = navSeq.next()
     try {
-      const listing = await api.browse(path)
-      if (!navSeq.isCurrent(ticket)) return null
+      const requestedMode = mode
+      const listing = await api.browse(path, BROWSE_KIND[requestedMode])
+      if (!navSeq.isCurrent(ticket) || requestedMode !== mode) return null
       currentPath = listing.path
+      saveState()
       driveInput.value = listing.path
       refreshBtn.disabled = false
       renderBreadcrumb(listing.path, listing.parent)
@@ -216,14 +277,14 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
       return
     }
 
-    const selectedPaths = new Set(selectedMedia.get().map((e) => e.path))
+    const selectedPaths = new Set(selectionStore(mode).get().map((e) => e.path))
     const rows = document.createDocumentFragment()
     for (const entry of entries) {
       const li = document.createElement('li')
       li.className = `entry entry-${entry.type}`
       li.dataset.path = entry.path
 
-      if (entry.type === 'video' || entry.type === 'audio') {
+      if (isSelectable(mode, entry)) {
         li.classList.add('entry-media')
         const checkbox = document.createElement('input')
         checkbox.type = 'checkbox'
@@ -256,7 +317,7 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
       const entry = li.dataset.path ? entriesByPath.get(li.dataset.path) : undefined
       if (!entry) return
       if (entry.type === 'dir') void navigate(entry.path)
-      else toggleSelection(entry)
+      else if (isSelectable(mode, entry)) toggleSelection(selectionStore(mode), entry)
     },
     '.media-checkbox',
   )
@@ -265,7 +326,7 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     if (!target.matches('.media-checkbox')) return
     const path = target.closest<HTMLElement>('.entry')?.dataset.path
     const entry = path ? entriesByPath.get(path) : undefined
-    if (entry) toggleSelection(entry)
+    if (entry && isSelectable(mode, entry)) toggleSelection(selectionStore(mode), entry)
   })
 
   driveInput.addEventListener('paste', () => setTimeout(() => navigateToPastedPath(driveInput.value), 0))
@@ -307,7 +368,12 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     }
   })
 
-  selectedMedia.subscribe((media) => {
+  // True while Proofread submissions are in flight (keeps the button disabled).
+  let proofreading = false
+
+  // Both stores feed the same list; only the active mode's selection is shown.
+  function renderSelection(): void {
+    const media = selectionStore(mode).get()
     const selectedPaths = new Set(media.map((v) => v.path))
     entryList.querySelectorAll<HTMLLIElement>('.entry-media').forEach((el) => {
       const isSelected = !!el.dataset.path && selectedPaths.has(el.dataset.path)
@@ -317,9 +383,103 @@ export function mountDirectoryBrowser(root: HTMLElement): void {
     })
     selectionCount.textContent = media.length > 0 ? `${media.length} selected` : ''
     clearSelectionBtn.hidden = media.length === 0
+    proofreadBtn.disabled = media.length === 0 || proofreading
     updateSelectAllUI()
+  }
+  // Like the other panels' store subscriptions these live as long as the page.
+  selectedMedia.subscribe(() => {
+    saveState()
+    if (mode === 'media') renderSelection()
+  })
+  selectedSubtitles.subscribe(() => {
+    saveState()
+    if (mode === 'srt') renderSelection()
+  })
+
+  // ---- Media / Subtitles mode ---------------------------------------------
+
+  function updateModeUI(): void {
+    modeSwitch.querySelectorAll<HTMLButtonElement>('.mode-option').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.mode === mode))
+      btn.classList.toggle('active', btn.dataset.mode === mode)
+    })
+    title.textContent = mode === 'media' ? 'Select Media' : 'Select Subtitles'
+    proofreadBtn.hidden = mode !== 'srt'
+    selectAllLabel.textContent = mode === 'media' ? ' Select all in this folder' : ' Select all subtitles in this folder'
+  }
+
+  function setMode(next: BrowserMode): void {
+    if (next === mode) return
+    mode = next
+    saveState()
+    proofreadNote.textContent = ''
+    updateModeUI()
+    // The rows on screen belong to the old mode: drop them and list the same
+    // folder again. navigate()'s Sequencer ticket supersedes any listing still
+    // in flight for the old mode.
+    currentEntries = []
+    entriesByPath = new Map()
+    entryList.replaceChildren()
+    renderSelection()
+    if (currentPath) void navigate(currentPath)
+    else loadDrives().catch((err) => renderListError(entryList, `Could not load drives: ${errMsg(err)}`))
+  }
+
+  modeSwitch.addEventListener('click', (e) => {
+    const m = (e.target as HTMLElement).closest<HTMLElement>('.mode-option')?.dataset.mode
+    if (m === 'media' || m === 'srt') setMode(m)
+  })
+
+  // ---- Proofread button ----------------------------------------------------
+
+  proofreadBtn.addEventListener('click', async () => {
+    const { toProofread, skipped } = partitionSubtitles(selectedSubtitles.get())
+    const skippedNote =
+      skipped.length > 0
+        ? `Skipped ${skipped.length} already-proofread file${skipped.length === 1 ? '' : 's'} (.fixed.srt): ${skipped.map((e) => e.name).join(', ')}.`
+        : ''
+    if (toProofread.length === 0) {
+      proofreadNote.textContent = skippedNote || 'Select at least one .srt file first.'
+      // A selection of only .fixed.srt files can never be submitted: drop it.
+      if (skipped.length > 0) selectedSubtitles.set([])
+      return
+    }
+    proofreading = true
+    proofreadNote.textContent = ''
+    proofreadBtn.disabled = true
+    try {
+      // One request at a time, in selection order, so the queue keeps that order.
+      const newTabs: TabInfo[] = []
+      const submittedPaths = new Set<string>()
+      const failures: { name: string; message: string }[] = []
+      for (const file of toProofread) {
+        try {
+          const res = await api.proofread(file.path)
+          newTabs.push({ id: res.jobId, mediaName: `${file.name} (proofread)` })
+          submittedPaths.add(file.path)
+        } catch (err) {
+          failures.push({ name: file.name, message: errMsg(err) })
+        }
+      }
+      const first = newTabs[0]
+      if (first) {
+        openTabs.set([...openTabs.get(), ...newTabs])
+        activeTabId.set(first.id)
+        onJobCreated()
+      }
+      proofreadNote.textContent = [skippedNote, summarizeFailures(failures)].filter(Boolean).join(' ')
+      // Submitted files and skipped .fixed.srt files leave the selection; failed
+      // ones stay checked for a retry. (Re-read the store: it may have changed.)
+      const skippedPaths = new Set(skipped.map((e) => e.path))
+      selectedSubtitles.set(selectedSubtitles.get().filter((f) => !submittedPaths.has(f.path) && !skippedPaths.has(f.path)))
+    } finally {
+      proofreading = false
+      renderSelection()
+    }
   })
 
   updateSortControlsUI()
+  updateModeUI()
+  renderSelection()
   loadDrives().catch((err) => renderListError(entryList, `Could not load drives: ${errMsg(err)}`))
 }

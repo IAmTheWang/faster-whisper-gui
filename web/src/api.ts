@@ -17,7 +17,7 @@ export interface Drive {
 export interface Entry {
   name: string
   path: string
-  type: 'dir' | 'video' | 'audio' | 'file'
+  type: 'dir' | 'video' | 'audio' | 'subtitle' | 'file'
   size: number
   modTime: number
   createdTime: number
@@ -29,7 +29,7 @@ export interface Listing {
   entries: Entry[]
 }
 
-export type BrowseKind = 'media' | 'exe' | 'dir'
+export type BrowseKind = 'media' | 'srt' | 'exe' | 'dir'
 
 export interface SettingsPaths {
   ffmpegPath: string
@@ -39,6 +39,12 @@ export interface SettingsPaths {
   ffmpegDefault: string
   whisperCliDefault: string
   modelsDirDefault: string
+  ollamaUrl: string
+  ollamaModel: string
+  ollamaKeyEnv: string
+  // Extra proofreading rules, one per line ("" = none).
+  proofreadRules: string
+  ollamaUrlDefault: string
 }
 
 export interface UpdateSettingsRequest {
@@ -46,6 +52,12 @@ export interface UpdateSettingsRequest {
   whisperCliPath?: string
   modelsDir?: string
   defaultVideoDir?: string
+  ollamaUrl?: string
+  ollamaModel?: string
+  // The NAME of an environment variable holding the API key, never the key.
+  ollamaKeyEnv?: string
+  // Extra proofreading rules, one per line; "" clears them.
+  proofreadRules?: string
 }
 
 export interface Model {
@@ -71,6 +83,8 @@ export interface HealthResponse {
   whisperCli: ComponentHealth
 }
 
+export type JobKind = 'transcribe' | 'proofread'
+
 export type OutputMode = 'same_as_source' | 'custom'
 
 export interface JobRequestView {
@@ -81,6 +95,11 @@ export interface JobRequestView {
   outputDir?: string
   maxLen?: number
   maxContext?: number
+  kind?: JobKind
+  // Transcribe jobs only: proofread the subtitle with the LLM afterwards.
+  proofread?: boolean
+  // Proofread jobs only: the .srt that was submitted.
+  inputPath?: string
 }
 
 export interface Job {
@@ -101,6 +120,12 @@ export type CreateJobRequest = JobRequestView
 export interface CreateJobResponse {
   jobId: string
   status: JobStatus
+}
+
+export interface OllamaModelsResponse {
+  reachable: boolean
+  models: string[]
+  error?: string
 }
 
 export interface ExportJobResponse {
@@ -205,6 +230,12 @@ export const api = {
 
   createJob(body: CreateJobRequest): Promise<CreateJobResponse> {
     return request<CreateJobResponse>('/api/jobs', jsonRequest('POST', body))
+  },
+
+  ollamaModels: () => request<OllamaModelsResponse>('/api/ollama/models'),
+
+  proofread(srtPath: string): Promise<CreateJobResponse> {
+    return request<CreateJobResponse>('/api/proofread', jsonRequest('POST', { srtPath }))
   },
 
   cancelJob: (id: string) => postAction(id, 'cancel'),

@@ -16,7 +16,8 @@ const (
 	StatusQueued          Status = "queued"
 	StatusExtractingAudio Status = "extracting_audio"
 	StatusTranscribing    Status = "transcribing"
-	StatusPaused          Status = "paused" // a transcribing job whose process is frozen; resumes where it left off
+	StatusPaused          Status = "paused"       // a transcribing job whose process is frozen; resumes where it left off
+	StatusProofreading    Status = "proofreading" // LLM proofreading stage; not pausable (no subprocess), cancelable
 	StatusDone            Status = "done"
 	StatusFailed          Status = "failed"
 	StatusCanceled        Status = "canceled"
@@ -37,6 +38,14 @@ const (
 	OutputCustom       OutputMode = "custom"
 )
 
+// Kind selects what a job does. The zero value means transcription.
+type Kind string
+
+const (
+	KindTranscribe Kind = "transcribe"
+	KindProofread  Kind = "proofread" // proofread an existing .srt; no audio involved
+)
+
 // Request is the fully-validated input needed to run a transcription job.
 // Paths are already absolute and cleaned by the time a Request is
 // constructed (see httpapi's job handler).
@@ -49,6 +58,9 @@ type Request struct {
 	OutputDir  string     `json:"outputDir,omitempty"`  // only meaningful when OutputMode == OutputCustom
 	MaxLen     int        `json:"maxLen,omitempty"`     // 0 = engine default
 	MaxContext int        `json:"maxContext,omitempty"` // -mc passed to whisper-cli; 0 disables context carryover (default)
+	Kind       Kind       `json:"kind,omitempty"`       // empty means KindTranscribe
+	Proofread  bool       `json:"proofread,omitempty"`  // transcribe jobs only: proofread the subtitle after transcription
+	InputPath  string     `json:"inputPath,omitempty"`  // KindProofread only: the .srt to proofread (never modified)
 }
 
 // Job is a Request plus its runtime state.
@@ -58,7 +70,7 @@ type Job struct {
 	Status    Status    `json:"status"`
 	Percent   float64   `json:"percent"`
 	Message   string    `json:"message,omitempty"`
-	SRTPath   string    `json:"srtPath,omitempty"` // set once Status == StatusDone
+	SRTPath   string    `json:"srtPath,omitempty"` // set once Status == StatusDone (also on a job canceled while proofreading, whose un-proofread subtitle was saved)
 	Error     string    `json:"error,omitempty"`   // set once Status == StatusFailed
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`

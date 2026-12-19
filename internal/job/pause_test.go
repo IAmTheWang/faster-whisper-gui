@@ -3,6 +3,8 @@ package job
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -51,7 +53,7 @@ func (e *pausableEngine) Transcribe(ctx context.Context, opts transcribe.Options
 		return ctx.Err()
 	}
 	onProgress(transcribe.Progress{Percent: 50, Message: "late"})
-	return nil
+	return os.WriteFile(opts.OutputPrefix+".srt", []byte(fakeSRT), 0o644)
 }
 
 func newPausableQueue(t *testing.T) (*Queue, *Store, *pausableEngine, *fakePublisher) {
@@ -70,7 +72,7 @@ func newPausableQueue(t *testing.T) (*Queue, *Store, *pausableEngine, *fakePubli
 
 func TestPauseAndResumeTranscribingJob(t *testing.T) {
 	q, store, eng, pub := newPausableQueue(t)
-	j, err := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, err := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +128,7 @@ func TestPauseAndResumeTranscribingJob(t *testing.T) {
 
 func TestCancelPausedJob(t *testing.T) {
 	q, store, eng, _ := newPausableQueue(t)
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	<-eng.started
 	waitForStatus(t, store, j.ID, StatusTranscribing, 2*time.Second)
 	if err := q.Pause(j.ID); err != nil {
@@ -141,7 +143,7 @@ func TestCancelPausedJob(t *testing.T) {
 func TestPauseFailureLeavesJobRunning(t *testing.T) {
 	q, store, eng, _ := newPausableQueue(t)
 	eng.ctl.err = errors.New("access denied")
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	<-eng.started
 	waitForStatus(t, store, j.ID, StatusTranscribing, 2*time.Second)
 	if err := q.Pause(j.ID); err == nil || errors.Is(err, ErrNotRunning) {
@@ -166,8 +168,8 @@ func TestPauseUnknownOrQueuedJob(t *testing.T) {
 
 func TestPauseAllFreezesRunningJobAndHoldsTheNext(t *testing.T) {
 	q, store, eng, _ := newPausableQueue(t)
-	j1, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
-	j2, _ := q.Submit(Request{MediaPath: `E:\v\2.mp4`, OutputMode: OutputSameAsSource})
+	j1, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
+	j2, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "2.mp4"), OutputMode: OutputSameAsSource})
 	<-eng.started
 	waitForStatus(t, store, j1.ID, StatusTranscribing, 2*time.Second)
 
@@ -201,7 +203,7 @@ func TestPauseAllFreezesRunningJobAndHoldsTheNext(t *testing.T) {
 
 func TestResumeAllThawsPausedJob(t *testing.T) {
 	q, store, eng, _ := newPausableQueue(t)
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	<-eng.started
 	waitForStatus(t, store, j.ID, StatusTranscribing, 2*time.Second)
 	_ = q.PauseAll()
@@ -218,7 +220,7 @@ func TestResumeAllThawsPausedJob(t *testing.T) {
 func TestShutdownReleasesHeldWorker(t *testing.T) {
 	q, _, _, _ := newPausableQueue(t)
 	_ = q.PauseAll()
-	_, _ = q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	_, _ = q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := q.Shutdown(ctx); err != nil {
@@ -243,7 +245,7 @@ func TestPauseAllDuringExtractionFreezesOnEngineStart(t *testing.T) {
 		TmpDir:        t.TempDir(),
 		Engine:        eng,
 	}, &fakePublisher{})
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	<-extracting
 	if err := q.PauseAll(); err != nil {
 		t.Fatal(err)
@@ -270,7 +272,7 @@ func (goneController) Resume() error  { return transcribe.ErrProcessGone }
 
 func TestProcessGoneIsAConflictNotAFailure(t *testing.T) {
 	q, store, eng, _ := newPausableQueue(t)
-	j, _ := q.Submit(Request{MediaPath: `E:\v\1.mp4`, OutputMode: OutputSameAsSource})
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "1.mp4"), OutputMode: OutputSameAsSource})
 	<-eng.started
 	waitForStatus(t, store, j.ID, StatusTranscribing, 2*time.Second)
 	q.setController(j.ID, goneController{})
