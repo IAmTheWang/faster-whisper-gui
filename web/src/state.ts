@@ -33,6 +33,10 @@ export class Store<T> {
 // directory browser (cleared once a batch of jobs is started).
 export const selectedMedia = new Store<Entry[]>([])
 
+// selectedSubtitles is the same for the file browser's Subtitles mode: the
+// checked .srt files waiting for the Proofread button.
+export const selectedSubtitles = new Store<Entry[]>([])
+
 // TabInfo is one entry in openTabs — carrying mediaName alongside the job id
 // so progressPanel's tab strip doesn't need an extra fetch just for a label.
 export interface TabInfo {

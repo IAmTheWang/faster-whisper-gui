@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"faster-whisper-gui/internal/settings"
 )
 
 func TestEffectivePathsFallBackToDefaults(t *testing.T) {
@@ -176,5 +178,40 @@ func TestLoadRecoversFromCorruptSettings(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "settings.json.bad")); err != nil {
 		t.Fatalf("corrupt file should be kept as settings.json.bad: %v", err)
+	}
+}
+
+func TestEffectiveOllamaURLDefault(t *testing.T) {
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveOllamaURL(); got != "http://localhost:11434" {
+		t.Errorf("EffectiveOllamaURL() = %q", got)
+	}
+	if got := cfg.EffectiveOllamaModel(); got != "" {
+		t.Errorf("EffectiveOllamaModel() = %q, want empty", got)
+	}
+	if got := cfg.EffectiveOllamaAPIKey(); got != "" {
+		t.Errorf("EffectiveOllamaAPIKey() = %q, want empty", got)
+	}
+	if err := cfg.Settings.Set(settings.Paths{OllamaURL: "http://h:1", OllamaModel: "m", OllamaKeyEnv: "FWG_TEST_OLLAMA_KEY"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FWG_TEST_OLLAMA_KEY", "secret")
+	if got := cfg.EffectiveProofreadRules(); got != "" {
+		t.Errorf("EffectiveProofreadRules() = %q, want empty", got)
+	}
+	if err := cfg.Settings.Set(settings.Paths{ProofreadRules: "a\nb"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveProofreadRules(); got != "a\nb" {
+		t.Errorf("EffectiveProofreadRules() = %q, want the stored rules", got)
+	}
+	if err := cfg.Settings.Set(settings.Paths{OllamaURL: "http://h:1", OllamaModel: "m", OllamaKeyEnv: "FWG_TEST_OLLAMA_KEY"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EffectiveOllamaURL() != "http://h:1" || cfg.EffectiveOllamaModel() != "m" || cfg.EffectiveOllamaAPIKey() != "secret" {
+		t.Errorf("overrides not honored: %q %q %q", cfg.EffectiveOllamaURL(), cfg.EffectiveOllamaModel(), cfg.EffectiveOllamaAPIKey())
 	}
 }

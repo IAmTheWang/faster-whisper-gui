@@ -20,6 +20,7 @@ import (
 	"faster-whisper-gui/internal/config"
 	"faster-whisper-gui/internal/httpapi"
 	"faster-whisper-gui/internal/job"
+	"faster-whisper-gui/internal/proofread"
 	"faster-whisper-gui/internal/sseutil"
 	"faster-whisper-gui/internal/subtitle"
 	"faster-whisper-gui/internal/transcribe"
@@ -68,27 +69,7 @@ func New(cfg *config.Config) (*App, error) {
 
 	store := job.NewStore()
 	broker := sseutil.NewBroker()
-	engine := &transcribe.WhisperCppEngine{CliPath: cfg.EffectiveWhisperCliPath}
-	pipeline := job.Pipeline{
-		ExtractAudio: func(ctx context.Context, mediaPath, outWavPath string) error {
-			return transcribe.ExtractAudio(ctx, cfg.EffectiveFfmpegPath(), mediaPath, outWavPath)
-		},
-		ProbeDuration: func(ctx context.Context, mediaPath string) (time.Duration, error) {
-			return transcribe.ProbeDuration(ctx, cfg.EffectiveFfprobePath(), mediaPath)
-		},
-		TmpDir: cfg.TmpDir,
-		Engine: engine,
-		// whisper hallucinates runaway repetition on silence/noise and masks
-		// profanity ("f*cking"); trim repeats to subtitle.MaxRepeat and
-		// spell masked words out in the saved .srt.
-		PostProcess: func(srtPath string) error {
-			stats, err := subtitle.CleanFile(srtPath)
-			if err == nil && stats.Changed() {
-				slog.Info("cleaned subtitles", "path", srtPath, "cuesDropped", stats.CuesDropped, "linesCollapsed", stats.LinesCollapsed, "linesUncensored", stats.LinesUncensored, "musicCuesDropped", stats.MusicCuesDropped, "longCuesDropped", stats.LongCuesDropped, "fillerCuesDropped", stats.FillerCuesDropped, "fillerLinesTrimmed", stats.FillerLinesTrimmed, "soundCuesDropped", stats.SoundCuesDropped, "soundLinesCleaned", stats.SoundLinesCleaned)
-			}
-			return err
-		},
-	}
+	pipeline := newPipeline(cfg)
 	queue := job.NewQueue(store, pipeline, broker)
 
 	api := httpapi.NewServer(cfg, store, queue, broker)
@@ -111,6 +92,64 @@ func New(cfg *config.Config) (*App, error) {
 	// All-jobs event streams never end on their own; end them when Shutdown starts.
 	srv.RegisterOnShutdown(api.CloseStreams)
 	return &App{Server: srv, queue: queue}, nil
+}
+
+// newPipeline builds the job pipeline as closures over cfg, so settings
+// changes apply to the next job without a restart.
+func newPipeline(cfg *config.Config) job.Pipeline {
+	engine := &transcribe.WhisperCppEngine{CliPath: cfg.EffectiveWhisperCliPath}
+	return job.Pipeline{
+		ExtractAudio: func(ctx context.Context, mediaPath, outWavPath string) error {
+			return transcribe.ExtractAudio(ctx, cfg.EffectiveFfmpegPath(), mediaPath, outWavPath)
+		},
+		ProbeDuration: func(ctx context.Context, mediaPath string) (time.Duration, error) {
+			return transcribe.ProbeDuration(ctx, cfg.EffectiveFfprobePath(), mediaPath)
+		},
+		TmpDir: cfg.TmpDir,
+		Engine: engine,
+		// whisper hallucinates runaway repetition on silence/noise and masks
+		// profanity ("f*cking"); trim repeats to subtitle.MaxRepeat and
+		// spell masked words out in the saved .srt.
+		PostProcess: func(srtPath string) error {
+			stats, err := subtitle.CleanFile(srtPath)
+			if err == nil && stats.Changed() {
+				slog.Info("cleaned subtitles", "path", srtPath, "cuesDropped", stats.CuesDropped, "linesCollapsed", stats.LinesCollapsed, "linesUncensored", stats.LinesUncensored, "musicCuesDropped", stats.MusicCuesDropped, "longCuesDropped", stats.LongCuesDropped, "fillerCuesDropped", stats.FillerCuesDropped, "fillerLinesTrimmed", stats.FillerLinesTrimmed, "soundCuesDropped", stats.SoundCuesDropped, "soundLinesCleaned", stats.SoundLinesCleaned)
+			}
+			return err
+		},
+		ProofreadBytes: func(ctx context.Context, src []byte, onProgress func(done, total int)) ([]byte, string, error) {
+			out, stats, err := proofread.ProofreadSRTBytes(ctx, newProofreadClient(cfg).Chat, src, cfg.EffectiveProofreadRules(), onProgress)
+			return out, proofreadSummary(stats, err), err
+		},
+		ProofreadFile: func(ctx context.Context, inPath, outPath string, onProgress func(done, total int)) (string, error) {
+			c := newProofreadClient(cfg)
+			stats, err := proofread.ProofreadFile(ctx, c.Chat, proofread.Params{Model: c.Model, Rules: cfg.EffectiveProofreadRules()}, inPath, outPath, onProgress)
+			return proofreadSummary(stats, err), err
+		},
+	}
+}
+
+// newProofreadClient builds a fresh client from the current settings, so a
+// Settings-panel change applies to the next proofread without a restart.
+func newProofreadClient(cfg *config.Config) *proofread.Client {
+	return &proofread.Client{
+		BaseURL: cfg.EffectiveOllamaURL(),
+		Model:   cfg.EffectiveOllamaModel(),
+		APIKey:  cfg.EffectiveOllamaAPIKey(),
+	}
+}
+
+// proofreadSummary renders stats as counts only (never subtitle text): it is
+// logged and shown to the user. It is logged at Info on success and Warn on
+// error (the error text itself is not logged here: the queue logs it).
+func proofreadSummary(s proofread.Stats, err error) string {
+	summary := fmt.Sprintf("cues=%d changed=%d rejected=%d failedBatches=%d", s.Cues, s.Changed, s.Rejected, s.FailedBatches)
+	if err != nil {
+		slog.Warn("proofread subtitles did not complete", "summary", summary)
+	} else {
+		slog.Info("proofread subtitles", "summary", summary)
+	}
+	return summary
 }
 
 // requireLoopbackAddr refuses to listen anywhere but a loopback interface:

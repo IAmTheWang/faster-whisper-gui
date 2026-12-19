@@ -135,6 +135,20 @@ func waitForStatus(t *testing.T, store *Store, id string, want Status, timeout t
 	}
 }
 
+// waitForEventCount polls until at least n events of type typ were published
+// for the job: the queue marks a job terminal in the store a moment before it
+// publishes the matching event, so a read right after waitForStatus races it.
+func waitForEventCount(t *testing.T, pub *fakePublisher, id, typ string, n int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for countEvents(pub, id, typ) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s: %d %q events within %s, want %d (events: %v)", id, countEvents(pub, id, typ), typ, timeout, n, pub.eventTypesFor(id))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestQueueRunsJobsSequentially(t *testing.T) {
 	store := NewStore()
 	pub := &fakePublisher{}
@@ -195,15 +209,7 @@ func TestQueueCancel(t *testing.T) {
 
 	waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
 
-	found := false
-	for _, ty := range pub.eventTypesFor(j.ID) {
-		if ty == "canceled" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected a %q event, got %v", "canceled", pub.eventTypesFor(j.ID))
-	}
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
 }
 
 func TestQueueEngineFailure(t *testing.T) {
@@ -228,15 +234,7 @@ func TestQueueEngineFailure(t *testing.T) {
 		t.Error("expected Error to be set on a failed job")
 	}
 
-	found := false
-	for _, ty := range pub.eventTypesFor(j.ID) {
-		if ty == "error" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected an %q event, got %v", "error", pub.eventTypesFor(j.ID))
-	}
+	waitForEventCount(t, pub, j.ID, "error", 1, 2*time.Second)
 }
 
 func TestQueueCancelWhileQueued(t *testing.T) {
@@ -684,5 +682,337 @@ func TestShutdownCancelsJobsAndRefusesNewOnes(t *testing.T) {
 	}
 	if err := q.Shutdown(ctx); err != nil {
 		t.Fatalf("second Shutdown: %v", err)
+	}
+}
+
+// proofreadFixture wires a queue with fake proofreading funcs.
+func newProofreadQueue(t *testing.T, engine *fakeEngine, p Pipeline) (*Queue, *Store, *fakePublisher) {
+	t.Helper()
+	store := NewStore()
+	pub := &fakePublisher{}
+	p.ExtractAudio = noopFfmpeg
+	p.ProbeDuration = fixedDuration(time.Second)
+	p.TmpDir = t.TempDir()
+	p.Engine = engine
+	q := NewQueue(store, p, pub)
+	// Registered after t.TempDir, so it runs first: no worker is still using
+	// the directories when they are removed.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = q.Shutdown(ctx)
+	})
+	return q, store, pub
+}
+
+func stagesFor(pub *fakePublisher, id string) []string {
+	pub.mu.Lock()
+	defer pub.mu.Unlock()
+	var out []string
+	for _, e := range pub.events {
+		if e.jobID != id || e.typ != "progress" {
+			continue
+		}
+		if m, ok := e.data.(map[string]any); ok {
+			out = append(out, m["stage"].(string))
+		}
+	}
+	return out
+}
+
+func countEvents(pub *fakePublisher, id, typ string) int {
+	n := 0
+	for _, ty := range pub.eventTypesFor(id) {
+		if ty == typ {
+			n++
+		}
+	}
+	return n
+}
+
+const proofreadSRT = "1\n00:00:00,000 --> 00:00:02,000\nFixed\n\n"
+
+func TestProofreadStageRunsAfterTranscriptionAndDeliversProofread(t *testing.T) {
+	var got []byte
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadBytes: func(ctx context.Context, src []byte, onProgress func(done, total int)) ([]byte, string, error) {
+			got = src
+			onProgress(1, 2)
+			onProgress(2, 2)
+			return []byte(proofreadSRT), "3 cues, 1 changed", nil
+		},
+	})
+	mediaDir := t.TempDir()
+	j, err := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "a.mp4"), OutputMode: OutputSameAsSource, Proofread: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
+	if string(got) != fakeSRT {
+		t.Errorf("ProofreadBytes got %q, want the cleaned subtitle", got)
+	}
+	data, err := os.ReadFile(filepath.Join(mediaDir, "a.srt"))
+	if err != nil || string(data) != proofreadSRT {
+		t.Errorf("delivered = %q, %v; want the proofread subtitle", data, err)
+	}
+	if done.SRTPath != filepath.Join(mediaDir, "a.srt") {
+		t.Errorf("SRTPath = %q", done.SRTPath)
+	}
+	stages := strings.Join(stagesFor(pub, j.ID), ",")
+	ti, pi := strings.Index(stages, "transcribing"), strings.Index(stages, "proofreading")
+	if ti < 0 || pi < ti {
+		t.Errorf("stages = %s; want transcribing then proofreading", stages)
+	}
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "done"); n != 1 {
+		t.Errorf("done events = %d, want 1", n)
+	}
+	assertDirEntries(t, mediaDir, "a.srt")
+}
+
+func TestProofreadFailureDeliversCleanedSubtitleWithWarning(t *testing.T) {
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadBytes: func(context.Context, []byte, func(int, int)) ([]byte, string, error) {
+			return nil, "", errors.New("ollama unreachable")
+		},
+	})
+	mediaDir := t.TempDir()
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "a.mp4"), OutputMode: OutputSameAsSource, Proofread: true})
+	done := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
+	if !strings.Contains(done.Message, "proofreading skipped") {
+		t.Errorf("Message = %q, want it to contain %q", done.Message, "proofreading skipped")
+	}
+	if done.Error != "" {
+		t.Errorf("Error = %q, want empty (job is not failed)", done.Error)
+	}
+	data, err := os.ReadFile(filepath.Join(mediaDir, "a.srt"))
+	if err != nil || string(data) != fakeSRT {
+		t.Errorf("delivered = %q, %v; want the cleaned subtitle unchanged", data, err)
+	}
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "done"); n != 1 {
+		t.Errorf("done events = %d, want 1", n)
+	}
+}
+
+func TestCancelDuringTranscriptionDeliversNothing(t *testing.T) {
+	called := false
+	q, store, pub := newProofreadQueue(t, &fakeEngine{delay: 5 * time.Second}, Pipeline{
+		ProofreadBytes: func(context.Context, []byte, func(int, int)) ([]byte, string, error) {
+			called = true
+			return nil, "", nil
+		},
+	})
+	mediaDir := t.TempDir()
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "a.mp4"), OutputMode: OutputSameAsSource, Proofread: true})
+	waitForStatus(t, store, j.ID, StatusTranscribing, 2*time.Second)
+	q.Cancel(j.ID)
+	waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
+	if called {
+		t.Error("ProofreadBytes was called for a job canceled during transcription")
+	}
+	assertDirEntries(t, mediaDir)
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
+		t.Errorf("canceled events = %d, want 1", n)
+	}
+}
+
+func TestCancelDuringProofreadingDeliversCleanedSubtitle(t *testing.T) {
+	started := make(chan struct{})
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadBytes: func(ctx context.Context, _ []byte, _ func(int, int)) ([]byte, string, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, "", ctx.Err()
+		},
+	})
+	mediaDir := t.TempDir()
+	j, _ := q.Submit(Request{MediaPath: filepath.Join(mediaDir, "a.mp4"), OutputMode: OutputSameAsSource, Proofread: true})
+	<-started
+	waitForStatus(t, store, j.ID, StatusProofreading, 2*time.Second)
+	q.Cancel(j.ID)
+	canceled := waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
+	data, err := os.ReadFile(filepath.Join(mediaDir, "a.srt"))
+	if err != nil || string(data) != fakeSRT {
+		t.Errorf("delivered = %q, %v; want the cleaned subtitle", data, err)
+	}
+	for _, want := range []string{"canceled", "un-proofread subtitle was saved"} {
+		if !strings.Contains(canceled.Message, want) {
+			t.Errorf("Message = %q, want it to contain %q", canceled.Message, want)
+		}
+	}
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
+		t.Errorf("canceled events = %d, want 1", n)
+	}
+	if n := countEvents(pub, j.ID, "done") + countEvents(pub, j.ID, "error"); n != 0 {
+		t.Errorf("done/error events = %d, want 0", n)
+	}
+	assertDirEntries(t, mediaDir, "a.srt")
+}
+
+func proofreadJobRequest(dir string) Request {
+	return Request{Kind: KindProofread, InputPath: filepath.Join(dir, "in.srt")}
+}
+
+func TestProofreadJobWritesFixedAndNeverTouchesInput(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "in.srt"), []byte(fakeSRT), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var gotIn, gotOut string
+	engine := &fakeEngine{}
+	q, store, pub := newProofreadQueue(t, engine, Pipeline{
+		ProofreadFile: func(ctx context.Context, in, out string, onProgress func(int, int)) (string, error) {
+			gotIn, gotOut = in, out
+			onProgress(1, 1)
+			return "3 cues, 1 changed", os.WriteFile(out, []byte(proofreadSRT), 0o644)
+		},
+	})
+	j, err := q.Submit(proofreadJobRequest(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForStatus(t, store, j.ID, StatusDone, 2*time.Second)
+	want := filepath.Join(dir, "in.fixed.srt")
+	if gotIn != filepath.Join(dir, "in.srt") || gotOut != want || done.SRTPath != want {
+		t.Errorf("in=%q out=%q SRTPath=%q; want out/SRTPath %q", gotIn, gotOut, done.SRTPath, want)
+	}
+	if !strings.Contains(done.Message, "3 cues, 1 changed") {
+		t.Errorf("Message = %q, want the summary", done.Message)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "in.srt")); string(b) != fakeSRT {
+		t.Errorf("input was modified: %q", b)
+	}
+	engine.mu.Lock()
+	if len(engine.prefixes) != 0 {
+		t.Error("a proofread job must not run the transcription engine")
+	}
+	engine.mu.Unlock()
+	waitForEventCount(t, pub, j.ID, "done", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "done"); n != 1 {
+		t.Errorf("done events = %d, want 1", n)
+	}
+	if !strings.Contains(strings.Join(stagesFor(pub, j.ID), ","), "proofreading") {
+		t.Error("no proofreading progress event")
+	}
+}
+
+func TestProofreadJobAllFailedMarksFailedWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in.srt"), []byte(fakeSRT), 0o644)
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadFile: func(context.Context, string, string, func(int, int)) (string, error) {
+			return "", errors.New("all 4 batches failed")
+		},
+	})
+	j, _ := q.Submit(proofreadJobRequest(dir))
+	failed := waitForStatus(t, store, j.ID, StatusFailed, 2*time.Second)
+	if !strings.Contains(failed.Error, "all 4 batches failed") {
+		t.Errorf("Error = %q", failed.Error)
+	}
+	assertDirEntries(t, dir, "in.srt")
+	waitForEventCount(t, pub, j.ID, "error", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "error"); n != 1 {
+		t.Errorf("error events = %d, want 1", n)
+	}
+}
+
+func TestProofreadJobCancelWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in.srt"), []byte(fakeSRT), 0o644)
+	started := make(chan struct{})
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadFile: func(ctx context.Context, _, _ string, _ func(int, int)) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	})
+	j, _ := q.Submit(proofreadJobRequest(dir))
+	<-started
+	q.Cancel(j.ID)
+	waitForStatus(t, store, j.ID, StatusCanceled, 2*time.Second)
+	assertDirEntries(t, dir, "in.srt")
+	waitForEventCount(t, pub, j.ID, "canceled", 1, 2*time.Second)
+	time.Sleep(20 * time.Millisecond) // then confirm it is not published twice
+	if n := countEvents(pub, j.ID, "canceled"); n != 1 {
+		t.Errorf("canceled events = %d, want 1", n)
+	}
+}
+
+func TestDuplicateTargetIncludesProofreadOutputs(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	q, _, _ := newProofreadQueue(t, &fakeEngine{delay: 5 * time.Second}, Pipeline{
+		ProofreadFile: func(ctx context.Context, _, _ string, _ func(int, int)) (string, error) {
+			select {
+			case <-block:
+			case <-ctx.Done():
+			}
+			return "", ctx.Err()
+		},
+	})
+	dir := t.TempDir()
+	// A transcription writing a.srt blocks a proofread of a.srt (its input is being produced)...
+	if _, err := q.Submit(Request{MediaPath: filepath.Join(dir, "a.mp4"), OutputMode: OutputSameAsSource}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Submit(Request{Kind: KindProofread, InputPath: filepath.Join(dir, "a.srt")}); !errors.Is(err, ErrDuplicateTarget) {
+		t.Errorf("proofread of an .srt being written: err = %v, want ErrDuplicateTarget", err)
+	}
+	// ...a proofread job's output blocks a second proofread of the same input...
+	if _, err := q.Submit(Request{Kind: KindProofread, InputPath: filepath.Join(dir, "b.srt")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Submit(Request{Kind: KindProofread, InputPath: filepath.Join(dir, "B.SRT")}); !errors.Is(err, ErrDuplicateTarget) {
+		t.Errorf("same proofread output twice: err = %v, want ErrDuplicateTarget", err)
+	}
+	// ...and a transcription that would overwrite a proofread job's input is busy too.
+	if _, err := q.Submit(Request{MediaPath: filepath.Join(dir, "b.mp4"), OutputMode: OutputSameAsSource}); !errors.Is(err, ErrDuplicateTarget) {
+		t.Errorf("transcribe over a proofread input: err = %v, want ErrDuplicateTarget", err)
+	}
+	// An unrelated proofread is fine.
+	if _, err := q.Submit(Request{Kind: KindProofread, InputPath: filepath.Join(dir, "c.srt")}); err != nil {
+		t.Errorf("unrelated proofread: %v", err)
+	}
+}
+
+func TestMessageNeverContainsSubtitleText(t *testing.T) {
+	const secret = "秘密のセリフ"
+	secretSRT := "1\n00:00:00,000 --> 00:00:02,000\n" + secret + "\n\n"
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in.srt"), []byte(secretSRT), 0o644)
+	q, store, pub := newProofreadQueue(t, &fakeEngine{}, Pipeline{
+		ProofreadBytes: func(ctx context.Context, src []byte, onProgress func(int, int)) ([]byte, string, error) {
+			onProgress(1, 2)
+			return []byte(secretSRT), "1 cues, 0 changed", nil
+		},
+		ProofreadFile: func(ctx context.Context, in, out string, onProgress func(int, int)) (string, error) {
+			onProgress(1, 2)
+			return "1 cues, 0 changed", os.WriteFile(out, []byte(secretSRT), 0o644)
+		},
+	})
+	a, _ := q.Submit(Request{MediaPath: filepath.Join(t.TempDir(), "a.mp4"), OutputMode: OutputSameAsSource, Proofread: true})
+	b, _ := q.Submit(proofreadJobRequest(dir))
+	for _, id := range []string{a.ID, b.ID} {
+		j := waitForStatus(t, store, id, StatusDone, 2*time.Second)
+		if strings.Contains(j.Message, secret) || strings.Contains(j.Error, secret) {
+			t.Errorf("job %s leaks subtitle text: message %q error %q", id, j.Message, j.Error)
+		}
+	}
+	pub.mu.Lock()
+	defer pub.mu.Unlock()
+	for _, e := range pub.events {
+		if strings.Contains(fmt.Sprint(e.data), secret) {
+			t.Errorf("event %s leaks subtitle text: %v", e.typ, e.data)
+		}
 	}
 }

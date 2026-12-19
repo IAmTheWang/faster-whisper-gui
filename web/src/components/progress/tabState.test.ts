@@ -23,6 +23,14 @@ describe('tab state transitions', () => {
     expect(s).toMatchObject({ status: 'transcribing', percent: 30, message: '', synced: true, events: 0 })
   })
 
+  it('a snapshot after the done event brings the job message (the event carries only the path)', () => {
+    const s = newTabState()
+    applyDone(s, { srtPath: 'E:\\v\\a.srt' })
+    expect(s.message).toBe('')
+    applySnapshot(s, { status: 'done', percent: 100, message: 'Proofread: cues=3 changed=1 rejected=0 failedBatches=0', srtPath: 'E:\\v\\a.srt', error: undefined })
+    expect(s).toMatchObject({ status: 'done', message: 'Proofread: cues=3 changed=1 rejected=0 failedBatches=0', srtPath: 'E:\\v\\a.srt' })
+  })
+
   it('live events bump the counter that guards against stale snapshots', () => {
     const s = newTabState()
     applyProgress(s, { stage: 'transcribing', percent: 10, message: 'a' })
